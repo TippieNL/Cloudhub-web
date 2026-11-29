@@ -726,6 +726,15 @@ round the code.
    email could not be sent and can try again or use a recovery code, and the
    log says which step failed (`two-step code not sent: smtp: …`).
 
+   An administrator does not have to read the log: **Security** →
+   **Two-step verification** says the same, as *Server setting: …* (the API
+   answers it as `mailProblem`, to administrators only). It also catches a
+   setting written twice in `.env` — only the first line counts, so a section
+   pasted in below the one it was meant to replace leaves the old, empty
+   `SMTP_HOST` in charge. When a code cannot be sent, an administrator's
+   message also names the mail server's step and status (for example `AUTH
+   refused (535)`, with a reminder that Gmail needs an app password).
+
 **Coming from text-message codes.** The update removes the SMS gateway
 settings (`SMS_*`, `TWILIO_*` — delete them from `.env`) and code. An account
 that had text-message codes on keeps two-step verification on, but has no

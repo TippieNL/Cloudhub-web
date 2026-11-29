@@ -295,10 +295,12 @@ Codes, recovery codes, addresses and SMTP credentials never reach
 `logs/php-error.log`: a failed email is logged by step and SMTP status only
 (`smtp: RCPT TO refused (550 5.1.x)`) — a server's own reply text often quotes
 the address, so it is dropped — and a bad setting by its name, never its
-value. There is no development outbox that writes codes to a file; to try the
-feature locally, point it at a local catcher such as Mailpit. The audit trail
-records `auth.login` (`second_factor`, then `success` with the method),
-`auth.two_factor` failures, `two_factor.email`, `two_factor.enable`,
+value. Administrators — and nobody else, not even a session waiting for its
+code — see the same in the Security panel: the setting's name, or the mail
+server's step and status. There is no development outbox that writes codes to a
+file; to try the feature locally, point it at a local catcher such as Mailpit.
+The audit trail records `auth.login` (`second_factor`, then `success` with the
+method), `auth.two_factor` failures, `two_factor.email`, `two_factor.enable`,
 `.email_change`, `.disable`, `.recovery_codes`, `.reauth` and `.admin_reset`.
 
 ### The mail server
