@@ -189,6 +189,28 @@ $checks['without SMTP_PORT the encryption picks the port'] = $port([]) === '[ope
     && $port(['smtp_encryption' => 'none', 'smtp_host' => '127.0.0.1']) === '[open 127.0.0.1:25 plain 10s]'
     && $port(['smtp_port' => 2525, 'smtp_timeout_seconds' => 999]) === '[open smtp.example.com:2525 plain 60s]';
 
+// --- telling an administrator why email is off ---------------------------------------
+
+$checks['with mail set up there is nothing to say'] = Mail::diagnose($base) === null;
+$checks['no SMTP_HOST says so'] = Mail::diagnose([]) === 'SMTP_HOST is not set in .env, so email is off.';
+$checks['an empty SMTP_HOST written twice says that only the first line counts'] =
+    str_contains((string)Mail::diagnose(['smtp_host' => ''], ['SMTP_HOST', 'APP_ENV']), 'SMTP_HOST is in .env more than once, and the first one is empty')
+    && !str_contains((string)Mail::diagnose(['smtp_host' => ''], ['SMTP_HOST', 'APP_ENV']), 'APP_ENV');
+$missingCa = (string)Mail::diagnose(['smtp_ca_file' => $scratch.'/no-such-ca.pem'] + $base);
+$checks['a CA bundle that cannot be read is named, with what to check'] = str_starts_with($missingCa, 'SMTP_CA_FILE is set but cannot be read; email is off.')
+    && str_contains($missingCa, 'at exactly that path') && !str_contains($missingCa, 'no-such-ca');
+$checks['a refused setting is named, and a repeated one noted'] = (string)Mail::diagnose(['smtp_encryption' => 'none', 'smtp_port' => 25] + $base, ['SMTP_PORT'])
+    === 'SMTP_ENCRYPTION=none is allowed only for a mail server on this machine or the local network; email is off. SMTP_PORT is in .env more than once, and only the first line counts.';
+$diagnosed = [Mail::diagnose(['smtp_password' => ''] + $base), Mail::diagnose(['mail_from_address' => 'nobody'] + $base), $missingCa];
+$checks['a diagnosis names settings, never their values'] = array_filter($diagnosed, static fn(?string $d): bool => $d === null
+    || str_contains($d, 'secret-app-pass') || str_contains($d, 'smtp.example.com') || str_contains($d, 'mailer@example.com') || str_contains($d, 'nobody')) === [];
+$checks['refused credentials say what to check'] = Mail::explain(new MailException(MailException::UNAVAILABLE, 'smtp: AUTH refused (535)'))
+    === 'AUTH refused (535): SMTP_USERNAME and SMTP_PASSWORD were not accepted (Gmail needs an app password there)'
+    && str_contains(Mail::explain(new MailException(MailException::UNAVAILABLE, 'smtp: AUTH refused (534)')), 'app password');
+$checks['other failures say the step and status as the log does'] =
+    Mail::explain(new MailException(MailException::UNAVAILABLE, 'smtp: could not connect to smtp.example.com:587 (110 Connection timed out)'))
+    === 'could not connect to smtp.example.com:587 (110 Connection timed out)';
+
 @unlink($scratch.'/error.log');
 @rmdir($scratch);
 

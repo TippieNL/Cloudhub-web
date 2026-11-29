@@ -639,6 +639,40 @@ scenario('unencrypted SMTP to the internet is refused, and the operator told why
     check('but not the password', !str_contains($log, $smtpPassword));
 });
 
+scenario('an administrator is told why email is off, and where a send failed; nobody else is', function () use ($base, $url, $admin, $adminPass, $viewer, $viewerPass, $address) {
+    $a = new Client($url['quiet']);
+    $a->signIn($admin, $adminPass);
+    $quiet = $a->get('/api/users/me/two-factor');
+    check('with no SMTP_HOST, the administrator is told so', ($quiet->json['mailProblem'] ?? null) === 'SMTP_HOST is not set in .env, so email is off.', $quiet->describe());
+    $v = new Client($url['quiet']);
+    $v->signIn($viewer, $viewerPass);
+    check('a viewer is not', !array_key_exists('mailProblem', $v->get('/api/users/me/two-factor')->json ?? []));
+
+    $a = new Client($url['internet']);
+    $a->signIn($admin, $adminPass);
+    $internet = $a->get('/api/users/me/two-factor');
+    check('a setting the server refuses is named to the administrator', str_starts_with((string)($internet->json['mailProblem'] ?? ''),
+        'SMTP_ENCRYPTION=none is allowed only for a mail server on this machine or the local network; email is off.'), $internet->describe());
+    $start = $a->post('/api/users/me/two-factor/start', ['action' => 'email', 'currentPassword' => $adminPass, 'email' => $address('admin')]);
+    check('and so is trying to turn it on there', $start->errorCode() === 'EMAIL_NOT_CONFIGURED'
+        && str_contains((string)($start->json['error']['message'] ?? ''), 'Server setting: SMTP_ENCRYPTION=none'), $start->describe());
+
+    sink('authfail');
+    $a = new Client($base);
+    $a->signIn($admin, $adminPass);
+    $failed = $a->post('/api/users/me/two-factor/start', ['action' => 'email', 'currentPassword' => $adminPass, 'email' => $address('admin')]);
+    check('a send that fails tells the administrator where', ($failed->json['error']['code'] ?? '') === 'EMAIL_UNAVAILABLE'
+        && str_contains((string)($failed->json['error']['message'] ?? ''), 'Mail server: AUTH refused (535): SMTP_USERNAME and SMTP_PASSWORD were not accepted'), $failed->describe());
+    $a->post('/api/users/me/two-factor/cancel');
+    $v = new Client($base);
+    $v->signIn($viewer, $viewerPass);
+    $viewerFailed = $v->post('/api/users/me/two-factor/start', ['action' => 'email', 'currentPassword' => $viewerPass, 'email' => $address('viewer')]);
+    check('and a viewer only that it failed', ($viewerFailed->json['error']['code'] ?? '') === 'EMAIL_UNAVAILABLE'
+        && !str_contains((string)($viewerFailed->json['error']['message'] ?? ''), 'Mail server'), $viewerFailed->describe());
+    $v->post('/api/users/me/two-factor/cancel');
+    sink('ok');
+});
+
 /* ---- STARTTLS ------------------------------------------------------------------- */
 
 scenario('over STARTTLS, with a certificate the server trusts', function () use ($url, $accounts, $address, $smtpPassword) {

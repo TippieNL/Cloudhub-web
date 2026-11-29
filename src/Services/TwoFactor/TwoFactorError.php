@@ -114,9 +114,11 @@ final class TwoFactorError extends \RuntimeException
             ['retryAfter' => $retryAfter], $retryAfter);
     }
 
-    public static function emailNotConfigured(): self
+    /** @param ?string $setting for an administrator only: which setting keeps email off (Mail::diagnose()) */
+    public static function emailNotConfigured(?string $setting = null): self
     {
-        return new self('EMAIL_NOT_CONFIGURED', 'This server cannot send email, so no code can be sent. Use a recovery code, or ask your administrator.', 503);
+        return new self('EMAIL_NOT_CONFIGURED', 'This server cannot send email, so no code can be sent. Use a recovery code, or ask your administrator.'
+            .($setting !== null ? ' Server setting: '.$setting : ''), 503);
     }
 
     /** On, with no address to send to: turned on when codes went by text message. */
@@ -131,16 +133,20 @@ final class TwoFactorError extends \RuntimeException
      * A refused address means something different depending on whose it is:
      * an address being added can be corrected and tried again, but the
      * account's own address cannot be changed from the sign-in screen.
+     *
+     * @param ?string $server for an administrator only: the step and status the
+     *        mail server failed at (Mail::explain()), never an address
      */
-    public static function fromMail(MailException $e, int $retryAfter, bool $newAddress): self
+    public static function fromMail(MailException $e, int $retryAfter, bool $newAddress, ?string $server = null): self
     {
+        $why = $server !== null ? ' Mail server: '.$server.'.' : '';
         if ($e->kind === MailException::REJECTED) {
-            return new self('EMAIL_REJECTED', $newAddress
+            return new self('EMAIL_REJECTED', ($newAddress
                 ? 'The mail server refused that address. Check it and try again.'
-                : 'The mail server refused the address codes go to, so no code was sent. Use a recovery code, or ask your administrator.', 422);
+                : 'The mail server refused the address codes go to, so no code was sent. Use a recovery code, or ask your administrator.').$why, 422);
         }
         return new self('EMAIL_UNAVAILABLE', 'The email could not be sent just now. If a code arrives anyway it will work; otherwise try again in '
-            .self::wait($retryAfter).', or use a recovery code.', 503, ['retryAfter' => $retryAfter], $retryAfter);
+            .self::wait($retryAfter).', or use a recovery code.'.$why, 503, ['retryAfter' => $retryAfter], $retryAfter);
     }
 
     public static function wrongPassword(): self

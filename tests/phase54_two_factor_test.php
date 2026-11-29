@@ -639,6 +639,39 @@ $checks['over SMTP, the code arrives in the body, and the subject has none'] = $
     && str_contains($wireHeaders, "\r\nSubject: Your CloudHub sign-in code\r\n") && in_array('RCPT TO:<alice@example.com>', $wire->commands, true);
 $checks['and signs the session in'] = ($smtpTf->verifySignIn($wireCode, null)['user']['id'] ?? null) === 1 && Auth::user()['id'] === 1;
 
+// --- telling an administrator why email is off --------------------------------------
+
+$asAdmin = static function (): void { $_SESSION = ['user_id' => 3, 'username' => 'admin', 'role' => 'admin']; };
+$asEditor = static function (): void { $_SESSION = ['user_id' => 2, 'username' => 'bob', 'role' => 'viewer']; };
+$asAdmin();
+$checks['an administrator is told which setting keeps email off'] = ($none->overview(3)['mailProblem'] ?? null) === 'SMTP_HOST is not set in .env, so email is off.';
+$repeatedTf = new TwoFactor($db, $accounts, $limiter, null, ['smtp_host' => '', 'env_repeated' => ['SMTP_HOST']] + $config, $clock);
+$checks['including an empty SMTP_HOST that shadows a later one'] = str_contains((string)($repeatedTf->overview(3)['mailProblem'] ?? ''), 'more than once, and the first one is empty');
+$checks['nothing is said while email works'] = !array_key_exists('mailProblem', $tf->overview(3));
+$refusedAdmin = refused(fn() => $none->startChange(3, 'admin', 'email', 'admin-pass-1234', 'admin@example.com'));
+$checks['turning it on without email says why, to an administrator'] = $refusedAdmin?->errorCode === 'EMAIL_NOT_CONFIGURED'
+    && str_contains($refusedAdmin->getMessage(), 'Server setting: SMTP_HOST is not set');
+$resetThrottles(); $now += 61;
+$mail->fail = new MailException(MailException::UNAVAILABLE, 'smtp: AUTH refused (535)');
+$failedAdmin = $tf->startChange(3, 'admin', 'email', 'admin-pass-1234', 'admin@example.com');
+$checks['and a failed send says where it failed'] = ($failedAdmin['error']['code'] ?? '') === 'EMAIL_UNAVAILABLE'
+    && str_contains($failedAdmin['error']['message'], 'Mail server: AUTH refused (535): SMTP_USERNAME and SMTP_PASSWORD were not accepted');
+$tf->cancelChange();
+$asEditor();
+$checks['anyone else is told only that email is off'] = !array_key_exists('mailProblem', $none->overview(2))
+    && !str_contains((string)refused(fn() => $none->startChange(2, 'bob', 'email', 'bob-pass-12345', 'bob@example.org'))?->getMessage(), 'Server setting');
+$failedEditor = $tf->startChange(2, 'bob', 'email', 'bob-pass-12345', 'bob@example.org');
+$checks['and not where a send failed'] = ($failedEditor['error']['code'] ?? '') === 'EMAIL_UNAVAILABLE'
+    && !str_contains($failedEditor['error']['message'], 'Mail server');
+$tf->cancelChange();
+$mail->fail = null;
+$signOut();
+$checks['nor is a sign-in waiting for its code'] = (function () use ($db, $none): bool {
+    Auth::login($db, 'alice', 'alice-pass-1234');
+    $e = refused(fn() => $none->sendSignInCode());
+    return $e?->errorCode === 'EMAIL_NOT_CONFIGURED' && !str_contains($e->getMessage(), 'Server setting');
+})();
+
 // --- what is written down ------------------------------------------------------------
 
 $codesSeen = [];

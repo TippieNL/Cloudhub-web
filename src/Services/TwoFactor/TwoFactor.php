@@ -9,6 +9,7 @@ use CloudHub\Services\AuditLog;
 use CloudHub\Services\Auth;
 use CloudHub\Services\EmailAddress;
 use CloudHub\Services\LoginRateLimiter;
+use CloudHub\Services\Mail\Mail;
 use CloudHub\Services\Mail\MailException;
 use CloudHub\Services\Mail\MailSender;
 use PDO;
@@ -76,13 +77,19 @@ final class TwoFactor
         $this->messages = Messages::fromConfig($config);
     }
 
-    /** What GET /api/users/me/two-factor answers: the account's settings, and what this server can do. */
+    /**
+     * What GET /api/users/me/two-factor answers: the account's settings, and
+     * what this server can do. An administrator also gets mailProblem while
+     * email is off: which setting is at fault, never its value, so the reason
+     * is on the screen rather than only in a log on the server.
+     */
     public function overview(int $userId): array
     {
         $ready = $this->accounts->schemaReady();
         $state = $ready ? $this->accounts->state($userId) : null;
         $enabled = (bool)($state['enabled'] ?? false);
-        return [
+        $problem = $this->mailProblemForAdmin();
+        return ($problem !== null ? ['mailProblem' => $problem] : []) + [
             'available' => $ready && $this->mailer !== null,
             'schemaReady' => $ready,
             'emailAvailable' => $this->mailer !== null,
@@ -220,7 +227,7 @@ final class TwoFactor
             $email = EmailAddress::normalize((string)$emailInput) ?? throw TwoFactorError::emailInvalid();
             if ($state['enabled'] && $state['email'] !== null && strcasecmp($state['email'], $email) === 0) throw TwoFactorError::sameEmail();
             // An address nobody can email cannot be proven, so it cannot be set.
-            if ($this->mailer === null) throw TwoFactorError::emailNotConfigured();
+            if ($this->mailer === null) throw TwoFactorError::emailNotConfigured($this->mailProblemForAdmin());
         } elseif (!$state['enabled']) {
             throw TwoFactorError::notEnabled();
         }
@@ -438,7 +445,7 @@ final class TwoFactor
      */
     private function deliver(array &$flow, int $userId, string $email, string $purpose, ?array $actor = null): array
     {
-        if ($this->mailer === null) throw TwoFactorError::emailNotConfigured();
+        if ($this->mailer === null) throw TwoFactorError::emailNotConfigured($this->mailProblemForAdmin());
         $now = $this->now();
         $wait = Code::fromArray($flow['code'] ?? null)?->resendIn($now, $this->resendSeconds()) ?? 0;
         if ($wait > 0) throw TwoFactorError::resendCooldown($wait);
@@ -464,7 +471,7 @@ final class TwoFactor
             error_log('['.Http::requestId().'] two-step code not sent: '.$e->getMessage());
             AuditLog::write($this->db, 'two_factor.email', 'failure',
                 ['purpose' => $purpose, 'provider' => $this->mailer->name(), 'kind' => $e->kind], $actor);
-            throw TwoFactorError::fromMail($e, $this->resendSeconds(), $purpose === 'new-email');
+            throw TwoFactorError::fromMail($e, $this->resendSeconds(), $purpose === 'new-email', $this->isAdmin() ? Mail::explain($e) : null);
         }
         AuditLog::write($this->db, 'two_factor.email', 'success',
             ['purpose' => $purpose, 'provider' => $this->mailer->name(), 'emailHint' => EmailAddress::mask($email)], $actor);
@@ -567,6 +574,22 @@ final class TwoFactor
         } catch (MailException $e) {
             error_log('['.Http::requestId().'] two-step notice not sent: '.$e->getMessage());
         }
+    }
+
+    /**
+     * Signed in as an administrator: told which setting keeps email off, and
+     * where a send failed, as the log is. Nobody else is: a session waiting
+     * for its code is not signed in, so it is never told either.
+     */
+    private function isAdmin(): bool
+    {
+        return (Auth::user()['role'] ?? null) === 'admin';
+    }
+
+    private function mailProblemForAdmin(): ?string
+    {
+        if ($this->mailer !== null || !$this->isAdmin()) return null;
+        return Mail::diagnose($this->config, (array)($this->config['env_repeated'] ?? [])) ?? 'Email is off.';
     }
 
     /* ---- settings -------------------------------------------------------------- */

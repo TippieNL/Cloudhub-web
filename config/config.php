@@ -64,6 +64,8 @@ return [
  // Two-step verification by email; see .env.example and SECURITY.md. With no
  // SMTP_HOST nobody can turn it on, and nothing about signing in changes.
  'smtp_host'=>trim((string)env('SMTP_HOST','')),
+ // Settings .env writes twice (see load_env()), for telling an administrator why email is off.
+ 'env_repeated'=>function_exists('env_repeated')?env_repeated():[],
  'smtp_port'=>(int)env('SMTP_PORT',0),
  'smtp_encryption'=>strtolower(trim((string)env('SMTP_ENCRYPTION','tls'))),
  'smtp_username'=>(string)env('SMTP_USERNAME',''),

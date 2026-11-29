@@ -2214,6 +2214,8 @@ function renderSecurity() {
     } else {
         summary = 'Off. Turn it on to be asked, after your password, for a code sent to your email.';
     }
+    // Administrators only: the server names the setting that keeps email off.
+    if (o.mailProblem) summary += ` Server setting: ${o.mailProblem}`;
     $('#tf-summary').textContent = summary;
     $('#tf-enable').hidden = !!o.enabled || !o.available;
     $('#tf-change').hidden = !o.enabled;
