@@ -72,7 +72,6 @@ return [
  'smtp_ca_file'=>trim((string)env('SMTP_CA_FILE','')),
  'mail_from_address'=>trim((string)env('MAIL_FROM_ADDRESS','')),
  'mail_from_name'=>trim((string)env('MAIL_FROM_NAME','CloudHub')),
- 'two_factor_secret'=>(string)env('TWO_FACTOR_SECRET',''),
  'two_factor_code_ttl_seconds'=>(int)env('TWO_FACTOR_CODE_TTL_SECONDS',300),
  'two_factor_max_attempts'=>(int)env('TWO_FACTOR_MAX_ATTEMPTS',5),
  'two_factor_resend_seconds'=>(int)env('TWO_FACTOR_RESEND_SECONDS',60),

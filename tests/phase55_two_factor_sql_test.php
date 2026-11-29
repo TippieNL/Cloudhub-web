@@ -25,10 +25,18 @@ $table = static function (string $source, string $name) use ($squash): ?string {
         ? $squash($m[1].' engine='.$m[2]) : null;
 };
 
-foreach (['two_factor_challenges', 'two_factor_recovery_codes', 'login_attempts'] as $name) {
+foreach (['two_factor_recovery_codes', 'login_attempts'] as $name) {
     $want = $table($migrate, $name);
     $checks["$name is created exactly as migrate.php creates it"] = $want !== null && $table($sql, $name) === $want;
 }
+// Emailed codes wait in the session now. A fresh installation gets no table
+// for them, from either file or from schema.sql; one that has it is told it
+// can go, and nothing drops it on its own.
+$schema = (string)file_get_contents($root.'/database/schema.sql');
+$checks['no file creates two_factor_challenges any more'] = $table($migrate, 'two_factor_challenges') === null
+    && $table($sql, 'two_factor_challenges') === null && $table($schema, 'two_factor_challenges') === null;
+$checks['both say the old table can be dropped, and leave that to the operator'] =
+    str_contains($migrate, "tableExists(\$pdo, 'two_factor_challenges')") && str_contains($sql, '--      DROP TABLE IF EXISTS two_factor_challenges;');
 
 // The columns on users, with migrate.php's definitions.
 foreach (['two_factor_email', 'two_factor_enabled_at'] as $column) {

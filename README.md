@@ -622,12 +622,18 @@ server's operator runs:
 php tools/reset-two-factor.php <username>
 ```
 
-**Codes and limits.** Codes are six digits from `random_int()`, stored only as
-an HMAC under `TWO_FACTOR_SECRET`, single-use, and valid for
-`TWO_FACTOR_CODE_TTL_SECONDS` (300). Each survives `TWO_FACTOR_MAX_ATTEMPTS`
-wrong guesses; asking for another replaces it and waits
-`TWO_FACTOR_RESEND_SECONDS` (60). Per hour, at most `TWO_FACTOR_EMAIL_PER_HOUR`
-code emails go to one account and to one address,
+**Codes and limits.** Codes are six digits from `random_int()`, single-use, and
+valid for `TWO_FACTOR_CODE_TTL_SECONDS` (300). A code is kept only in the
+session that asked for it, as a salted hash — never in the database, so a copy
+of the database (a backup, a phpMyAdmin left open) holds nothing that turns
+into a live code. Each sign-in has its own: signing in on a second device does
+not stop a code already sent to the first, and no session can use another's.
+Each code survives `TWO_FACTOR_MAX_ATTEMPTS` wrong guesses; asking for another
+replaces it and waits `TWO_FACTOR_RESEND_SECONDS` (60).
+
+The hourly limits are kept in the database, per account and per client
+address, so opening new sessions does not reset them. Per hour, at most
+`TWO_FACTOR_EMAIL_PER_HOUR` code emails go to one account and to one address,
 `TWO_FACTOR_EMAIL_IP_PER_HOUR` from one client address, and after
 `TWO_FACTOR_FAILURES_PER_HOUR` wrong codes (or recovery codes) for one account
 — `TWO_FACTOR_IP_FAILURES_PER_HOUR` from one client address — verification is
@@ -647,12 +653,14 @@ round the code.
 **What the server needs.**
 
 1. `php database/migrate.php` — adds two nullable columns to `users`
-   (`two_factor_email`, `two_factor_enabled_at`), the tables
-   `two_factor_challenges` and `two_factor_recovery_codes`, and the `email_*`
-   values of `login_attempts.scope`. No account data is deleted, and every
-   account starts with it off. Until it has run, sign-in works exactly as
-   before and the settings panel says the database needs updating. Without a
-   PHP command line (phpMyAdmin or Adminer only), run
+   (`two_factor_email`, `two_factor_enabled_at`), the table
+   `two_factor_recovery_codes`, and the `email_*` values of
+   `login_attempts.scope`. No account data is deleted, and every account
+   starts with it off. (A database set up by an earlier version also has
+   `two_factor_challenges`, where codes used to wait; nothing uses it now, and
+   `migrate.php` says it can be dropped.) Until it has run, sign-in works
+   exactly as before and the settings panel says the database needs updating.
+   Without a PHP command line (phpMyAdmin or Adminer only), run
    `database/migrations/20261009_two_factor_email.sql` against the CloudHub
    database instead: the same changes as plain SQL, and safe to run again.
    Both work on a database that never had two-step verification and on one set
@@ -670,7 +678,10 @@ round the code.
    | `MAIL_FROM_NAME` | the sender's name, also used in each message (default `CloudHub`) |
    | `SMTP_TIMEOUT_SECONDS` | how long to wait for the server (default 10) |
    | `SMTP_CA_FILE` | a CA bundle, for a PHP without one (Android/KSWEB) |
-   | `TWO_FACTOR_SECRET` | 32+ random bytes, hex: `php -r 'echo bin2hex(random_bytes(32)), PHP_EOL;'` |
+
+   `TWO_FACTOR_SECRET`, which earlier versions asked for, is no longer read:
+   codes stay out of the database, so there is nothing for it to protect.
+   Remove it from `.env` whenever convenient.
 
    For example, Gmail (needs 2-Step Verification on the Google account, then
    an app password from *Google Account → Security → App passwords*):
@@ -689,8 +700,10 @@ round the code.
    Amazon SES…) works with the SMTP credentials it issues. CloudHub signs in
    with a username and password (AUTH PLAIN or LOGIN), so a provider that only
    allows OAuth for SMTP cannot be used. A domain of your own needs SPF and
-   DKIM set up for the sender, or codes land in spam. Values are read as
-   written: don't wrap a password in quotes unless the quotes are part of it.
+   DKIM set up for the sender, or codes land in spam. Quotes and spaces around
+   a value are removed when `.env` is read, so a password that begins or ends
+   with a quote character or a space arrives changed (the log then says
+   `AUTH refused (535)`): have the provider issue another.
 
    Certificates are always verified against `SMTP_HOST`. On Android/KSWEB,
    whose PHP often has no CA bundle, download one (for example curl's
@@ -745,16 +758,15 @@ the same guard as every other route. Refusals carry stable codes —
 show at most a masked address (`k•••@example.com`). The Users list
 (`GET /api/users`) gains `twoFactorEnabled`, never an address.
 
-**The Android app** (Cloudhub-2) asks for the emailed code too, from version
-4.4: after a right password it has the code sent, takes it (or a recovery
-code), and keeps the same limits and countdowns as the web app; **Settings** →
-**Two-step verification** turns it on and off, changes the address and makes
-new recovery codes. Version 4.3 was built for text-message codes: it can still
-finish a sign-in — it asks the server to send the code and checks it — but
-speaks of texts, and cannot turn it on or change the address (it asks for a
-phone number). Version 4.2 and earlier show the server's message — *"This
-account uses two-step verification…"* — instead of signing in, and cost no
-email.
+**The Android app** (Cloudhub-2) was built for the text-message codes, up to
+and including 4.7. It can finish a sign-in — after a right password it asks
+the server to send the code and checks it, or a recovery code — but speaks of
+a texted code and a phone number ending in "••". Its **Settings** → **Two-step
+verification** screen cannot manage email codes: it asks for a phone number
+and reports that the server cannot send text messages. Turn it on, change the
+address and make new recovery codes from the web app. Version 4.2 and earlier
+show the server's message — *"This account uses two-step verification…"* —
+instead of signing in, and cost no email.
 
 ## Storage and quotas
 

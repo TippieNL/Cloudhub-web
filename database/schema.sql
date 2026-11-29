@@ -47,25 +47,6 @@ CREATE TABLE IF NOT EXISTS security_events (
  INDEX idx_security_events_type(event_type,created_at)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
--- An emailed code waiting to be entered. One row per account and purpose
--- ('login', 'confirm' for proving the current address before a change, 'email'
--- for proving a new address): asking again replaces it, which is what makes an
--- older code stop working, and using it deletes it. code_hash is an HMAC of the
--- code under a server secret, never the code itself. id is random and is what
--- the session holds. Times are UTC, written by PHP.
-CREATE TABLE IF NOT EXISTS two_factor_challenges (
- id CHAR(32) NOT NULL PRIMARY KEY,
- user_id INT UNSIGNED NOT NULL,
- purpose VARCHAR(16) NOT NULL,
- code_hash CHAR(64) NULL,
- attempts INT UNSIGNED NOT NULL DEFAULT 0,
- created_at DATETIME NOT NULL,
- sent_at DATETIME NULL,
- expires_at DATETIME NULL,
- UNIQUE KEY uq_two_factor_challenge(user_id, purpose),
- INDEX idx_two_factor_challenge_created(created_at)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
-
 -- One-time recovery codes for an account whose mailbox is out of reach. Only
 -- a SHA-256 of each is kept; used_at marks the one that has been spent.
 CREATE TABLE IF NOT EXISTS two_factor_recovery_codes (

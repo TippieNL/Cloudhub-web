@@ -1,7 +1,7 @@
 <?php
 declare(strict_types=1);
 
-namespace CloudHub\Services;
+namespace CloudHub\Services\TwoFactor;
 
 use CloudHub\Services\Mail\MailException;
 
@@ -10,20 +10,21 @@ use CloudHub\Services\Mail\MailException;
  *
  * The HTTP status is the exception code, so anything that only knows
  * RuntimeException still answers sensibly; two_factor_try() in the front
- * controller additionally sends the stable error code, the details (attempts
- * left, how long to wait) and a Retry-After when there is a wait.
+ * controller also sends the stable error code, the details (attempts left, how
+ * long to wait) and a Retry-After header when there is a wait. The web app and
+ * the Android app branch on these codes, so they do not change.
  *
- * Every message here is written for the person at the keyboard, and none of
- * them says whether an account or an email address exists: they are only ever
- * reached by a session that has already proven the account's password.
+ * Every message is written for the person at the keyboard. None says whether an
+ * account or an address exists: they are only reached by a session that has
+ * already proven the account's password.
  */
 final class TwoFactorError extends \RuntimeException
 {
     /**
      * @param bool $countsAsFailure a wrong code or recovery code, which the
-     *             failure limits are there to count; everything else -- an
-     *             expired code, a malformed one, a code never sent -- is not a
-     *             guess and gives its throttle slot back
+     *        hourly failure limits exist to count. Anything else -- an expired
+     *        code, a malformed one, one never sent -- is not a guess, and gives
+     *        its throttle slot back.
      */
     public function __construct(
         public readonly string $errorCode,
@@ -36,12 +37,18 @@ final class TwoFactorError extends \RuntimeException
         parent::__construct($message, $status);
     }
 
+    /** The shape a change's answer carries when its email could not go out. */
+    public function asProblem(): array
+    {
+        return ['code' => $this->errorCode, 'message' => $this->getMessage(), 'retryAfter' => $this->retryAfter];
+    }
+
     public static function signInExpired(): self
     {
         return new self('TWO_FACTOR_EXPIRED', 'Your sign-in timed out. Enter your password again.', 401);
     }
 
-    public static function noAction(): self
+    public static function noPendingChange(): self
     {
         return new self('TWO_FACTOR_NO_PENDING_CHANGE', 'That change has timed out or was replaced. Start again.', 409);
     }
@@ -64,14 +71,19 @@ final class TwoFactorError extends \RuntimeException
         return new self('TWO_FACTOR_CODE_INVALID', $message, 422, ['attemptsLeft' => $attemptsLeft], 0, true);
     }
 
-    public static function tooManyAttempts(): self
+    public static function codeExhausted(): self
     {
         return new self('TWO_FACTOR_CODE_EXHAUSTED', 'Too many wrong codes. Request a new code.', 410);
     }
 
-    public static function malformedCode(int $length): self
+    public static function malformedCode(): self
     {
-        return new self('VALIDATION_FAILED', 'Enter the '.$length.'-digit code from the email.', 422);
+        return new self('VALIDATION_FAILED', 'Enter the '.Code::LENGTH.'-digit code from the email.', 422);
+    }
+
+    public static function malformedRecoveryCode(): self
+    {
+        return new self('VALIDATION_FAILED', 'A recovery code is 16 letters and digits, like abcd-efgh-jkmn-pqrs.', 422);
     }
 
     public static function recoveryWrong(): self
@@ -107,22 +119,28 @@ final class TwoFactorError extends \RuntimeException
         return new self('EMAIL_NOT_CONFIGURED', 'This server cannot send email, so no code can be sent. Use a recovery code, or ask your administrator.', 503);
     }
 
-    /**
-     * Two-step verification is on for this account but there is no address
-     * to send its code to: it was turned on when codes went by text message.
-     */
+    /** On, with no address to send to: turned on when codes went by text message. */
     public static function noEmailAddress(): self
     {
         return new self('TWO_FACTOR_NO_EMAIL', 'Sign-in codes now go by email, and this account has no address for them yet. Use a recovery code, or ask your administrator.', 409);
     }
 
-    public static function fromMail(MailException $e, int $retryAfter): self
+    /**
+     * The mail server did not take the message.
+     *
+     * A refused address means something different depending on whose it is:
+     * an address being added can be corrected and tried again, but the
+     * account's own address cannot be changed from the sign-in screen.
+     */
+    public static function fromMail(MailException $e, int $retryAfter, bool $newAddress): self
     {
-        return match ($e->kind) {
-            MailException::REJECTED => new self('EMAIL_REJECTED', 'The mail server refused that address. Check it and try again.', 422),
-            default => new self('EMAIL_UNAVAILABLE', 'The email could not be sent just now. If a code arrives anyway it will work; otherwise try again in '
-                .self::wait($retryAfter).', or use a recovery code.', 503, ['retryAfter' => $retryAfter], $retryAfter),
-        };
+        if ($e->kind === MailException::REJECTED) {
+            return new self('EMAIL_REJECTED', $newAddress
+                ? 'The mail server refused that address. Check it and try again.'
+                : 'The mail server refused the address codes go to, so no code was sent. Use a recovery code, or ask your administrator.', 422);
+        }
+        return new self('EMAIL_UNAVAILABLE', 'The email could not be sent just now. If a code arrives anyway it will work; otherwise try again in '
+            .self::wait($retryAfter).', or use a recovery code.', 503, ['retryAfter' => $retryAfter], $retryAfter);
     }
 
     public static function wrongPassword(): self
@@ -147,7 +165,7 @@ final class TwoFactorError extends \RuntimeException
 
     public static function unknownAction(): self
     {
-        return new self('VALIDATION_FAILED', 'action must be one of email, disable, recovery', 422);
+        return new self('VALIDATION_FAILED', 'action must be one of '.implode(', ', TwoFactor::ACTIONS), 422);
     }
 
     public static function notMigrated(): self
@@ -158,7 +176,6 @@ final class TwoFactorError extends \RuntimeException
     private static function wait(int $seconds): string
     {
         if ($seconds < 90) return max(1, $seconds).' second'.($seconds === 1 ? '' : 's');
-        $minutes = (int)ceil($seconds / 60);
-        return $minutes.' minutes';
+        return (int)ceil($seconds / 60).' minutes';
     }
 }

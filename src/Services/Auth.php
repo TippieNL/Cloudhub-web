@@ -210,8 +210,8 @@ final class Auth {
      * remembers which account is waiting for its code (pendingSecondFactor()),
      * but holds no user_id, so every route, WebDAV included, still treats it
      * as signed out. Only finishSecondFactor(), after the code has been
-     * checked, signs it in. A caller that reads false as "refused" is
-     * therefore never wrong in the dangerous direction.
+     * checked (CloudHub\Services\TwoFactor\TwoFactor), signs it in. A caller
+     * that reads false as "refused" is never wrong in the dangerous direction.
      */
     public static function login(PDO $pdo,string $username,string $password): bool {
         // A new attempt abandons any sign-in still waiting for its code.
@@ -244,16 +244,16 @@ final class Auth {
          *
          * A database error here propagates and the sign-in fails. Only a
          * database without the columns at all reads as "off" (see
-         * TwoFactorRepository::state()), because nobody could have turned it
-         * on there.
+         * TwoFactor\Accounts::state()), because nobody could have turned it on
+         * there.
          */
-        if((new \CloudHub\Repositories\TwoFactorRepository($pdo))->requiredFor((int)$user['id'])){
+        if((new \CloudHub\Services\TwoFactor\Accounts($pdo))->requiredFor((int)$user['id'])){
             session_regenerate_id(true);$now=time();
             $_SESSION=['created_at'=>$now,'last_seen_at'=>$now,'rotated_at'=>$now,'csrf'=>bin2hex(random_bytes(32)),
                 'two_factor_login'=>['user'=>(int)$user['id'],'username'=>(string)$user['username'],'at'=>$now]];
             return false;
         }
-        self::establish($pdo,$user,false);
+        self::establish($pdo,$user,null);
         return true;
     }
 
@@ -261,7 +261,7 @@ final class Auth {
      * The sign-in in this session that has proven its password and is waiting
      * for its emailed code, or null. Lapses after SECOND_FACTOR_WINDOW.
      *
-     * @return array{user:int,username:string,at:int,challenge?:string}|null
+     * @return array{user:int,username:string,at:int,code?:array}|null
      */
     public static function pendingSecondFactor(): ?array {
         $pending=$_SESSION['two_factor_login']??null;
@@ -280,8 +280,10 @@ final class Auth {
      * -- no password proven in this session, or proven too long ago -- it does
      * nothing and returns null. The account is read again, so one disabled in
      * the meantime is not signed in, and the role is the current one.
+     *
+     * $verifiedAt is when the second factor was proven, by the caller's clock.
      */
-    public static function finishSecondFactor(PDO $pdo): ?array {
+    public static function finishSecondFactor(PDO $pdo, ?int $verifiedAt = null): ?array {
         $pending=self::pendingSecondFactor();
         if($pending===null)return null;
         unset($_SESSION['two_factor_login']);
@@ -289,7 +291,7 @@ final class Auth {
         $stmt->execute([(int)$pending['user']]);
         $user=$stmt->fetch(PDO::FETCH_ASSOC);
         if(!$user||!(bool)$user['is_active'])return null;
-        self::establish($pdo,$user,true);
+        self::establish($pdo,$user,$verifiedAt??time());
         return self::user();
     }
 
@@ -301,11 +303,27 @@ final class Auth {
      * factor. When an account turns two-step verification on, it is what
      * decides which of its sessions keep going (see revalidateAccount()).
      */
-    private static function establish(PDO $pdo,array $user,bool $secondFactor): void {
-        session_regenerate_id(true);$now=time();
+    private static function establish(PDO $pdo,array $user,?int $secondFactorAt): void {
+        if($secondFactorAt===null){
+            session_regenerate_id(true);
+        }else{
+            /*
+             * The old ID is left holding an empty session rather than deleted.
+             * The emailed code lives in the session, and deleting the file is
+             * not enough to retire it: a request queued on the old ID's lock --
+             * the same code sent twice, or raced -- already has the file open,
+             * and would read the copy from before this request, code and all,
+             * and sign in a second time. Writing an empty session there first
+             * means it finds nothing to finish.
+             */
+            $kept=$_SESSION;$_SESSION=[];
+            session_regenerate_id(false);
+            $_SESSION=$kept;
+        }
+        $now=time();
         unset($_SESSION['two_factor_login'],$_SESSION['two_factor_action']);
         $_SESSION['user_id']=(int)$user['id'];$_SESSION['username']=(string)$user['username'];$_SESSION['role']=(string)($user['role']??'viewer');$_SESSION['created_at']=$now;$_SESSION['last_seen_at']=$now;$_SESSION['rotated_at']=$now;$_SESSION['account_checked_at']=$now;$_SESSION['csrf']=bin2hex(random_bytes(32));
-        if($secondFactor)$_SESSION['two_factor_verified_at']=$now;else unset($_SESSION['two_factor_verified_at']);
+        if($secondFactorAt!==null)$_SESSION['two_factor_verified_at']=$secondFactorAt;else unset($_SESSION['two_factor_verified_at']);
         $pdo->prepare('UPDATE users SET last_login_at = CURRENT_TIMESTAMP WHERE id = ?')->execute([(int)$user['id']]);
     }
     public static function logout(): void {self::destroySession();}

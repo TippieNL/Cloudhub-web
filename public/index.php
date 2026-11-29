@@ -22,10 +22,10 @@ use CloudHub\Services\ThumbnailService;
 use CloudHub\Services\ThumbnailScan;
 use CloudHub\Services\MediaProbe;
 use CloudHub\Services\AuditLog;
-use CloudHub\Services\TwoFactor;
-use CloudHub\Services\TwoFactorError;
+use CloudHub\Services\TwoFactor\Accounts as TwoFactorAccounts;
+use CloudHub\Services\TwoFactor\TwoFactor;
+use CloudHub\Services\TwoFactor\TwoFactorError;
 use CloudHub\Services\Mail\Mail;
-use CloudHub\Repositories\TwoFactorRepository;
 use CloudHub\Repositories\JobRepository;
 use CloudHub\Services\Jobs\JobEnvironment;
 use CloudHub\Services\Jobs\JobType;
@@ -475,7 +475,7 @@ function db(): PDO {
 */
 function two_factor(): TwoFactor {
     static $service = null; global $config;
-    return $service ??= new TwoFactor(db(), new TwoFactorRepository(db()), new LoginRateLimiter(db(), $config),
+    return $service ??= new TwoFactor(db(), new TwoFactorAccounts(db()), new LoginRateLimiter(db(), $config),
         Mail::fromConfig($config), $config);
 }
 /**
@@ -854,7 +854,7 @@ if ($path === '/api/auth/login' && $method === 'POST') api_try(function()use($co
          */
         if (($pending = Auth::pendingSecondFactor()) !== null) {
             $limiter->clearUserFailures($u);
-            $twoFactor = two_factor()->beginLogin();
+            $twoFactor = two_factor()->beginSignIn();
             AuditLog::write(db(), 'auth.login', 'second_factor', [], ['id' => (int)$pending['user'], 'username' => (string)$pending['username']]);
             Http::json(['success' => false,
                 'error' => ['code' => 'TWO_FACTOR_REQUIRED',
@@ -877,7 +877,7 @@ if ($path === '/api/auth/status' && $method === 'GET') {
     // a reload lands back on the code rather than on the password.
     if (Auth::user() === null && Auth::pendingSecondFactor() !== null) {
         try {
-            $twoFactor = two_factor()->loginStatus();
+            $twoFactor = two_factor()->signInStatus();
             if ($twoFactor !== null) $status['twoFactor'] = $twoFactor;
         } catch (Throwable $e) {
             error_log('['.Http::requestId().'] two-step status unavailable: '.$e->getMessage());
@@ -893,14 +893,14 @@ if ($path === '/api/auth/status' && $method === 'GET') {
  */
 if (str_starts_with($path, '/api/auth/two-factor/') && $method === 'POST') two_factor_try(function () use ($path) {
     Auth::verifyCsrf();
-    if ($path === '/api/auth/two-factor/send') return two_factor()->sendLoginCode();
-    if ($path === '/api/auth/two-factor/cancel') { two_factor()->cancelLogin(); return ['success' => true]; }
+    if ($path === '/api/auth/two-factor/send') return two_factor()->sendSignInCode();
+    if ($path === '/api/auth/two-factor/cancel') { two_factor()->cancelSignIn(); return ['success' => true]; }
     if ($path !== '/api/auth/two-factor/verify') throw new RuntimeException('API endpoint not found', 404);
     $b = Http::body(4096);
     $code = array_key_exists('code', $b) ? Http::string($b, 'code', 1, 32) : null;
     $recovery = array_key_exists('recoveryCode', $b) ? Http::string($b, 'recoveryCode', 1, 64) : null;
     if (($code === null) === ($recovery === null)) Http::error(422, 'VALIDATION_FAILED', 'Send either code or recoveryCode');
-    $signedIn = two_factor()->verifyLogin($code, $recovery);
+    $signedIn = two_factor()->verifySignIn($code, $recovery);
     AuditLog::write(db(), 'auth.login', 'success', ['secondFactor' => $signedIn['method']]);
     $answer = ['success' => true, 'user' => $signedIn['user'], 'csrfToken' => $_SESSION['csrf']];
     if ($signedIn['recoveryCodesLeft'] !== null) $answer['recoveryCodesLeft'] = $signedIn['recoveryCodesLeft'];
@@ -2327,16 +2327,16 @@ if ($path === '/api/files/upload' && $method === 'POST') api_try(function()use($
             $password = Http::string($b, 'currentPassword', 1, 4096);
             $email = array_key_exists('email', $b) ? Http::string($b, 'email', 1, 254) : null;
             $how = array_key_exists('method', $b) ? Http::string($b, 'method', 1, 20) : 'email';
-            return two_factor()->startAction($id, (string)$user['username'], $action, $password, $email, $how);
+            return two_factor()->startChange($id, (string)$user['username'], $action, $password, $email, $how);
         }
-        if ($path === '/api/users/me/two-factor/resend') return two_factor()->resendAction($id);
-        if ($path === '/api/users/me/two-factor/cancel') { two_factor()->cancelAction($id); return ['success' => true]; }
+        if ($path === '/api/users/me/two-factor/resend') return two_factor()->resendChange($id);
+        if ($path === '/api/users/me/two-factor/cancel') { two_factor()->cancelChange(); return ['success' => true]; }
         if ($path !== '/api/users/me/two-factor/confirm') throw new RuntimeException('API endpoint not found', 404);
         $b = Http::body(4096);
         $code = array_key_exists('code', $b) ? Http::string($b, 'code', 1, 32) : null;
         $recovery = array_key_exists('recoveryCode', $b) ? Http::string($b, 'recoveryCode', 1, 64) : null;
         if (($code === null) === ($recovery === null)) Http::error(422, 'VALIDATION_FAILED', 'Send either code or recoveryCode');
-        return two_factor()->confirmAction($id, $code, $recovery);
+        return two_factor()->confirmChange($id, $code, $recovery);
     });
 
     if ($path === '/api/users' && $method === 'GET') api_try(function() {
@@ -2344,7 +2344,7 @@ if ($path === '/api/files/upload' && $method === 'POST') api_try(function()use($
         release_session_lock();
         // Whether each account has two-step verification on, so an
         // administrator can tell who a reset would apply to. Never the address.
-        $twoFactor = (new TwoFactorRepository(db()))->enabledUserIds();
+        $twoFactor = (new TwoFactorAccounts(db()))->enabledUserIds();
         return array_map(static fn(array $u): array => $u + ['twoFactorEnabled' => isset($twoFactor[$u['id']])],
             (new UserRepository(db()))->all());
     });

@@ -144,22 +144,10 @@ $pdo->exec("CREATE TABLE IF NOT EXISTS jobs (
  INDEX idx_jobs_user (user_id, created_at)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
 
-// Two-step verification: codes waiting to be entered, and the one-time
-// recovery codes of accounts that have it on. Nothing reads these until an
-// account turns the feature on, and every account starts with it off.
-$pdo->exec("CREATE TABLE IF NOT EXISTS two_factor_challenges (
- id CHAR(32) NOT NULL PRIMARY KEY,
- user_id INT UNSIGNED NOT NULL,
- purpose VARCHAR(16) NOT NULL,
- code_hash CHAR(64) NULL,
- attempts INT UNSIGNED NOT NULL DEFAULT 0,
- created_at DATETIME NOT NULL,
- sent_at DATETIME NULL,
- expires_at DATETIME NULL,
- UNIQUE KEY uq_two_factor_challenge(user_id, purpose),
- INDEX idx_two_factor_challenge_created(created_at)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
-
+// Two-step verification: the one-time recovery codes of accounts that have it
+// on. Nothing reads them until an account turns the feature on, and every
+// account starts with it off. (Emailed codes wait in the session that asked
+// for them, not in the database.)
 $pdo->exec("CREATE TABLE IF NOT EXISTS two_factor_recovery_codes (
  id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
  user_id INT UNSIGNED NOT NULL,
@@ -239,6 +227,16 @@ if (columnExists($pdo, 'users', 'two_factor_phone')) {
         echo "$waiting account(s) have two-step verification on from then, with no email address yet: they sign in with a\n";
         echo "recovery code and add one under Security, or an administrator resets it (Users screen, or tools/reset-two-factor.php).\n";
     }
+}
+
+/*
+ * Where emailed codes used to wait, before they moved into the session that
+ * asked for them. Nothing reads or writes it any more, and what is left in it
+ * -- hashes of codes that expired within five minutes of being sent -- is of
+ * no use to anyone. Kept, so this script deletes nothing; it can be dropped.
+ */
+if (tableExists($pdo, 'two_factor_challenges')) {
+    echo "two_factor_challenges is no longer used and can be dropped: DROP TABLE two_factor_challenges;\n";
 }
 
 addColumn($pdo, 'storage_servers', 'is_active', 'TINYINT(1) NOT NULL DEFAULT 1');
