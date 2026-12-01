@@ -21,7 +21,9 @@ if (PHP_SAPI !== 'cli') { http_response_code(404); exit; }
 
 require dirname(__DIR__).'/config/bootstrap.php';
 
+use CloudHub\Helpers\Db;
 use CloudHub\Services\FileService;
+use CloudHub\Services\Media\MediaLibrary;
 use CloudHub\Services\ThumbnailScan;
 use CloudHub\Services\ThumbnailService;
 
@@ -37,13 +39,26 @@ foreach ($args as $arg) {
 
 /** @var array $config from config/bootstrap.php */
 $fs = new FileService($config);
-$thumbs = new ThumbnailService($fs, dirname(__DIR__).'/storage/.thumbnails');
-$scan = new ThumbnailScan($fs, $thumbs, dirname(__DIR__).'/storage/.cache');
+// The media catalogue is kept by the same scan, as the API's is, and told of
+// each thumbnail as it is kept. Without a database to reach, the scan makes
+// thumbnails alone.
+$media = null;
+$thumbs = new ThumbnailService($fs, dirname(__DIR__).'/storage/.thumbnails',
+    static function (string $file) use (&$media): void { $media?->thumbnailKept($file); });
+try {
+    $media = new MediaLibrary(Db::connection(), $fs, $thumbs, dirname(__DIR__));
+} catch (\Throwable $e) {
+    fwrite(STDERR, 'The database cannot be reached, so the media catalogue is not updated: '.$e->getMessage().PHP_EOL);
+}
+$scan = new ThumbnailScan($fs, $thumbs, dirname(__DIR__).'/storage/.cache', $media);
 
 $line = function (array $p): string {
     $phase = $p['done'] ? 'done' : ($p['phase'] ?? 'not started');
-    return sprintf('%-6s %d found, %d checked: %d made, %d already there, %d frames kept, %d unreadable, %d skipped, %d removed',
-        $phase, $p['found'], $p['processed'], $p['generated'], $p['valid'], $p['adopted'], $p['failed'], $p['skipped'], $p['removed']);
+    $m = $p['media'];
+    return sprintf('%-9s %d found, %d checked: %d made, %d already there, %d frames kept, %d unreadable, %d skipped, %d removed'
+        .' | catalogue: %d added, %d updated, %d current, %d removed',
+        $phase, $p['found'], $p['processed'], $p['generated'], $p['valid'], $p['adopted'], $p['failed'], $p['skipped'], $p['removed'],
+        $m['added'], $m['updated'], $m['current'], $m['removed']);
 };
 
 if ($statusOnly) {

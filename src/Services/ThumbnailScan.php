@@ -2,6 +2,8 @@
 declare(strict_types=1);
 namespace CloudHub\Services;
 
+use CloudHub\Services\Media\MediaLibrary;
+use CloudHub\Services\Media\Probe;
 use RuntimeException;
 
 /**
@@ -17,6 +19,12 @@ use RuntimeException;
  *  - walk: list every image and video, a folder at a time, into a file on
  *    disk -- so a store of a million photos costs a file of their names, not a
  *    million entries in memory;
+ *  - catalogue: read that list and bring each file's row in the media
+ *    catalogue up to date (MediaLibrary::refresh()) -- which is how photos and
+ *    videos uploaded before the catalogue existed get their rows -- then drop
+ *    the rows of files that have gone. Before make, so that a server whose
+ *    storage cannot keep thumbnails (make stops at once, saying why) still
+ *    gets its catalogue;
  *  - make: read that list from where it got to and give every image a current
  *    thumbnail, skipping those that have one and those known to be
  *    unreadable, and bring video frames over from the first layout;
@@ -50,13 +58,28 @@ final class ThumbnailScan
 
     private const COUNTS = ['generated' => 0, 'valid' => 0, 'adopted' => 0, 'failed' => 0, 'skipped' => 0, 'removed' => 0];
 
+    /** The catalogue pass's counts: what MediaLibrary::refresh() answered, and rows pruned. */
+    private const MEDIA_COUNTS = ['added' => 0, 'updated' => 0, 'current' => 0, 'removed' => 0, 'skipped' => 0];
+
+    /**
+     * The state's layout. 2 added the catalogue pass: a scan recorded by an
+     * earlier version is begun again, so every file already in the store is
+     * catalogued on the first slice after an upgrade.
+     */
+    private const VERSION = 2;
+
+    private const PHASES = ['walk', 'catalogue', 'make', 'sweep', 'done'];
     private string $stateFile;
     private string $listFile;
     private string $lockFile;
     private string $claimFile;
 
-    /** @param string $stateDir where the scan keeps its place, `storage/.cache` */
-    public function __construct(private FileService $fs, private ThumbnailService $thumbs, string $stateDir)
+    /**
+     * @param string $stateDir where the scan keeps its place, `storage/.cache`
+     * @param ?MediaLibrary $media the catalogue to keep up to date; without it
+     *        there is no catalogue pass
+     */
+    public function __construct(private FileService $fs, private ThumbnailService $thumbs, string $stateDir, private ?MediaLibrary $media = null)
     {
         $dir = rtrim(str_replace('\\', '/', $stateDir), '/');
         if (!is_dir($dir)) @mkdir($dir, 0775, true);
@@ -94,6 +117,7 @@ final class ThumbnailScan
             while ($state['phase'] !== 'done' && microtime(true) < $deadline) {
                 $state = match ($state['phase']) {
                     'walk' => $this->walk($state, $deadline),
+                    'catalogue' => $this->catalogue($state, $deadline),
                     'make' => $this->make($state, $deadline),
                     'sweep' => $this->sweep($state, $deadline),
                 };
@@ -215,7 +239,7 @@ final class ThumbnailScan
             throw new RuntimeException('Unable to start the thumbnail scan', 500);
         }
         return [
-            'version' => 1,
+            'version' => self::VERSION,
             'phase' => 'walk',
             'startedAt' => gmdate('c'),
             'finishedAt' => null,
@@ -226,6 +250,9 @@ final class ThumbnailScan
             'processed' => 0,
             'sweep' => [''],
             'counts' => self::COUNTS,
+            'catalogueOffset' => 0,
+            'pruneAfter' => 0,
+            'media' => self::MEDIA_COUNTS,
         ];
     }
 
@@ -247,7 +274,8 @@ final class ThumbnailScan
                     $rel = $this->fs->relative($child);
                     if (is_dir($child)) {
                         $state['walk'][] = rawurlencode($rel);
-                    } elseif (is_file($child) && (ThumbnailService::isImage($child) || ThumbnailService::isVideo($child))) {
+                    } elseif (is_file($child) && (ThumbnailService::isImage($child) || ThumbnailService::isVideo($child)
+                        || ($this->media !== null && Probe::kindOf($child) !== null))) {
                         fwrite($out, rawurlencode($rel)."\n");
                         $state['found']++;
                     }
@@ -256,7 +284,51 @@ final class ThumbnailScan
         } finally {
             fclose($out);
         }
-        if (!$state['walk']) $state['phase'] = 'make';
+        if (!$state['walk']) $state['phase'] = $this->media !== null && $this->media->ready() ? 'catalogue' : 'make';
+        return $state;
+    }
+
+    /* ---- catalogue: a row for each ---------------------------------------- */
+
+    /**
+     * Bring each listed file's catalogue row up to date, then drop rows whose
+     * file is gone, a window of them at a time. A file whose row is current
+     * costs a stat and a lookup, so a scan of an unchanged store is quick.
+     */
+    private function catalogue(array $state, float $deadline): array
+    {
+        if ($this->media === null || !$this->media->ready()) {
+            $state['phase'] = 'make';
+            return $state;
+        }
+        if ($state['catalogueOffset'] >= 0) {
+            $in = @fopen($this->listFile, 'rb');
+            if ($in === false) {
+                $state['catalogueOffset'] = -1;
+            } else {
+                try {
+                    fseek($in, $state['catalogueOffset']);
+                    $root = $this->fs->root();
+                    while (microtime(true) < $deadline) {
+                        $line = fgets($in);
+                        if ($line === false) { $state['catalogueOffset'] = -1; break; }
+                        $state['catalogueOffset'] = (int)ftell($in);
+                        $rel = rawurldecode(rtrim($line, "\r\n"));
+                        if ($rel === '' || $rel === '/') continue;
+                        $state['media'][$this->media->refresh($root.$rel)]++;
+                    }
+                } finally {
+                    fclose($in);
+                }
+            }
+        }
+        // Listed files done: now the rows the listing did not account for.
+        while ($state['catalogueOffset'] < 0 && microtime(true) < $deadline) {
+            $window = $this->media->pruneWindow($state['pruneAfter'], 500);
+            $state['media']['removed'] += $window['removed'];
+            if ($window['next'] === null) { $state['phase'] = 'make'; break; }
+            $state['pruneAfter'] = $window['next'];
+        }
         return $state;
     }
 
@@ -399,11 +471,13 @@ final class ThumbnailScan
     {
         if (!is_file($this->stateFile)) return null;
         $state = json_decode((string)@file_get_contents($this->stateFile), true);
-        if (!is_array($state) || ($state['version'] ?? 0) !== 1
-            || !in_array($state['phase'] ?? null, ['walk', 'make', 'sweep', 'done'], true)) {
+        if (!is_array($state) || ($state['version'] ?? 0) !== self::VERSION
+            || !in_array($state['phase'] ?? null, self::PHASES, true)) {
             return null;
         }
         $state['counts'] = array_merge(self::COUNTS, array_map('intval', (array)($state['counts'] ?? [])));
+        $state['media'] = array_merge(self::MEDIA_COUNTS, array_map('intval', array_intersect_key((array)($state['media'] ?? []), self::MEDIA_COUNTS)));
+        foreach (['catalogueOffset', 'pruneAfter'] as $key) $state[$key] = (int)($state[$key] ?? 0);
         $state['walk'] = array_values(array_map('strval', (array)($state['walk'] ?? [])));
         $state['sweep'] = array_values(array_map('strval', (array)($state['sweep'] ?? [])));
         foreach (['found', 'offset', 'processed', 'finishedTs'] as $key) $state[$key] = (int)($state[$key] ?? 0);
@@ -436,6 +510,9 @@ final class ThumbnailScan
             'failed' => $counts['failed'],
             'skipped' => $counts['skipped'],
             'removed' => $counts['removed'],
+            // The media catalogue pass (see catalogue()): rows added, updated,
+            // already current, removed, and files skipped.
+            'media' => array_merge(self::MEDIA_COUNTS, (array)($state['media'] ?? [])),
             'startedAt' => $state['startedAt'] ?? null,
             'finishedAt' => $state['finishedAt'] ?? null,
             'format' => ThumbnailService::FORMAT,

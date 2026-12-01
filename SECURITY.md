@@ -129,6 +129,17 @@ application internals plus common secret, backup, SQL, log and INI artefacts.
 For an internet-facing NAS, keep `storage/files` outside the web document root
 where practical and terminate traffic with HTTPS.
 
+The media catalogue (`src/Services/Media/`) reads the headers of every uploaded
+photo and video, so its readers are written for hostile files: every read is
+checked against the file's real size and counted against a 1 MB budget, every
+declared box, element or chunk size is checked against its parent before it is
+believed, walks are capped in the number of boxes they visit, and a file that
+does not add up is reported with no size or length rather than parsed
+hopefully. No decoder or external program runs, and SVG is matched as text and
+never parsed as XML, so no entity in it is expanded or fetched. Its rows are
+read through `GET /api/media`, which needs a signed-in account like a folder
+listing does.
+
 ## Application cache (phpFastCache)
 
 phpFastCache reads its entries back with `unserialize()`, which instantiates

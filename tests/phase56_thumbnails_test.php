@@ -604,8 +604,8 @@ $checks['the old flat cache is gone from the code'] =
 $checks['the background job makes the thumbnails the route serves'] =
     str_contains($jobs('ThumbnailsJob'), '$thumbs = $env->thumbnails();')
     && str_contains($jobs('ThumbnailsJob'), "\$thumbs->ensure(\$full, true)['status'] === ThumbnailService::GENERATED")
-    && str_contains($jobs('JobEnvironment'), "new ThumbnailService(\$this->files, \$this->projectDir.'/storage/.thumbnails')")
-    && str_contains($index, "new ThumbnailService(\$fs, dirname(__DIR__).'/storage/.thumbnails')");
+    && str_contains($jobs('JobEnvironment'), "new ThumbnailService(\$this->files, \$this->projectDir.'/storage/.thumbnails',")
+    && str_contains($index, "new ThumbnailService(\$fs, dirname(__DIR__).'/storage/.thumbnails',");
 $checks['a task that cannot keep thumbnails fails, saying why'] =
     str_contains($jobs('ThumbnailsJob'), 'if (in_array((int)$e->getCode(), [503, ThumbnailService::CANNOT_KEEP], true)) throw $e;');
 $checks['and a background copy carries them'] =
@@ -621,7 +621,7 @@ $checks['and versions every thumbnail it shows, by time and size'] =
     && str_contains($app, 'thumbnailUrlFor(f.path, f.mtime, f.bytes)')
     && substr_count($app, "appUrl('/api/thumbnail?path=") === 1;
 $checks['the command line runs the same scan'] =
-    str_contains($read('tools/thumbnails.php'), "\$scan = new ThumbnailScan(\$fs, \$thumbs, dirname(__DIR__).'/storage/.cache');");
+    str_contains($read('tools/thumbnails.php'), "\$scan = new ThumbnailScan(\$fs, \$thumbs, dirname(__DIR__).'/storage/.cache', \$media);");
 
 /* --- tidy up ---------------------------------------------------------------------------- */
 

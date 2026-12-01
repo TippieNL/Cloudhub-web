@@ -176,12 +176,15 @@ shared storage — keeps its thumbnails.
 ### Photos already in the store: the scan
 
 Photos uploaded before this version, or copied straight onto the disk, are
-found by a background scan that works in three phases:
+found by a background scan that works in four phases:
 
 1. **walk** — lists every file in the store into a work list on disk;
-2. **make** — goes through the list, making each thumbnail that is missing,
+2. **catalogue** — brings each listed file's row in the media catalogue up to
+   date and drops rows whose file has gone (see **Media catalogue**); skipped
+   where the catalogue has not been migrated;
+3. **make** — goes through the list, making each thumbnail that is missing,
    stale or damaged and counting the ones already current;
-3. **sweep** — removes thumbnails and markers whose photo has gone, and the
+4. **sweep** — removes thumbnails and markers whose photo has gone, and the
    300 px thumbnails of the old flat cache in `storage/.thumbnails/images`
    (the video frames clients contributed to it are moved into the mirror).
 
@@ -228,7 +231,8 @@ Three ways to run it:
 The report has `started`, `done`, `busy`, `phase`, `found`, `processed`,
 `generated`, `valid` (already current), `adopted` (video frames brought
 across), `failed`, `skipped` (videos with no frame yet, images this server's
-GD cannot read), `removed`, `startedAt`, `finishedAt` and `format`.
+GD cannot read), `removed`, `media` (the catalogue pass: `added`, `updated`,
+`current`, `removed`, `skipped`), `startedAt`, `finishedAt` and `format`.
 
 ### Formats
 
@@ -336,6 +340,15 @@ checkout, creates its own accounts and a folder of its own in the store, runs
 background tasks with `tools/worker.php --once`, and removes what it made when
 it is done. It runs the thumbnail scan over the whole store, which makes
 thumbnails and never changes a photo.
+
+So does the media catalogue (see **Media catalogue**), the same way:
+
+```bash
+php tests/http/media_run.php
+```
+
+The probe's fixtures in `tests/fixtures/media` are real files made by ffmpeg;
+see the README there.
 
 ## Required PHP extensions
 
@@ -465,6 +478,80 @@ walk before answering with what it has found. The answer then says
 the web app and the Android app do that, showing results as they grow. Without
 the application cache there is nothing to carry on from, so the walk gets the
 full 20 seconds.
+
+## Media catalogue
+
+Every photo and video in the store has a row in the `media` table describing
+it. The files themselves stay exactly where and as they are — nothing is
+renamed, moved or copied to build it — because folders, WebDAV, share links,
+favorites and thumbnails all find a file by its path. The catalogue follows the
+files.
+
+| Column | What it holds |
+|---|---|
+| `id` | the row's id; it stays the same through renames and moves |
+| `filename` | the file's name now |
+| `original_filename` | the name it was uploaded with — "beach.jpg" when the store saved it as "beach (1).jpg", and still "IMG_0001.jpg" after it is renamed |
+| `mime_type` | what the bytes are (a PNG named `.jpg` is `image/png`), else by extension |
+| `media_type` | `image` or `video`, by extension, as the web app decides |
+| `file_size` | bytes |
+| `file_path` | where it is in the store, `/Photos/2026/beach.jpg` |
+| `thumbnail_path` | where its thumbnail is kept, relative to the project (`storage/.thumbnails/files/Photos/2026/beach.jpg.webp`); `NULL` until one is |
+| `width`, `height` | as shown: a phone photo stored on its side (EXIF orientation), a HEIC with a rotation, a portrait phone video with a rotation matrix all report the upright size |
+| `duration_ms` | a video's length in milliseconds |
+| `uploaded_at` | when it was uploaded, UTC |
+
+`path_hash` (one row per path, compared byte for byte) and `file_mtime` (so a
+file changed in place is described again) are bookkeeping.
+
+**What it can measure.** Everything is read from the files' own headers, in
+PHP, with no ffmpeg or other program — KSWEB has none. JPEG, PNG, GIF, WebP,
+BMP and TIFF through `getimagesize()`; HEIC, HEIF and AVIF, MP4, M4V, MOV,
+3GP, fragmented MP4 (OBS, browser recordings), WebM, MKV and AVI by small
+readers in `src/Services/Media/`; SVG from its root element. A probe reads a
+few kilobytes and never more than 1 MB, whatever a file claims about itself.
+MPEG-PS (`.mpg`), MPEG-TS (`.ts`, `.mts`, `.m2ts`) and Ogg are catalogued
+without a size or length, as is anything damaged: `NULL`, not a guess. A WebM
+recorded live by a browser often states no length at all; it has none here
+either.
+
+**Keeping it in step.** Every route that writes, moves or removes a file tells
+the catalogue, beside the ledger, share links and favorites: uploads (both
+kinds), WebDAV `PUT`, `MOVE` and `DELETE`, rename, move, copy, delete, the
+trash (which keeps the rows with the entry, so a restored photo comes back with
+its original name and upload date) and background copies and extractions. A
+thumbnail is recorded on its row the moment it is kept. A failure is logged
+and never fails the operation it was describing.
+
+**Files already uploaded.** `php database/migrate.php` creates the table and
+then catalogues every photo and video already in the store. Each gets the name
+it was uploaded under and its upload date from the upload ledger
+(`file_metadata`), which has both for everything uploaded through CloudHub
+since quotas began; a file the ledger never saw — copied straight onto the
+disk, say — gets its own name and its modification time. Run again, it only
+checks. On a very large store, `php database/migrate.php --skip-media` leaves
+it to the background scan instead.
+
+After that, files that arrive behind CloudHub's back are caught by the
+background thumbnail scan's **catalogue** phase (the Android app drives it;
+see **Thumbnails**), which also drops rows whose file has gone; the scan state
+from before this version is begun again, so the first slice after upgrading
+covers the whole store. Or all at once:
+
+```bash
+php tools/media.php            # describe every photo and video now
+php tools/media.php --status   # how many are catalogued
+```
+
+**Reading it.** `GET /api/media` returns a page, newest upload first:
+`?type=image|video`, `?folder=/Photos` (everything beneath it),
+`?limit=` (1–500, default 100) and `?offset=`; the answer has `media`,
+`total`, `limit` and `offset`. `?path=/Photos/beach.jpg` or `?id=12` return
+one row. Each row is `id`, `filename`, `originalFilename`, `mimeType`,
+`mediaType`, `fileSize`, `filePath`, `thumbnailPath`, `width`, `height`,
+`durationMs` and `uploadedAt` (ISO 8601, UTC). It is a read, open to every
+signed-in account as a folder listing is; the thumbnail itself is still served
+by `GET /api/thumbnail?path=`. Until the table exists it answers `503`.
 
 ## Favorites
 

@@ -117,7 +117,8 @@ abstract class BaseJobType implements JobType
 
     /**
      * Charge every file at or below $target to the job's owner, as the
-     * synchronous routes charge what an account uploads or copies. Recording
+     * synchronous routes charge what an account uploads or copies, and
+     * describe its photos and videos in the media catalogue. Recording
      * replaces a path's row, so doing it twice after a resume charges once.
      */
     protected static function recordOwnership(JobContext $ctx, string $target): void
@@ -125,6 +126,7 @@ abstract class BaseJobType implements JobType
         $env = $ctx->env();
         $fs = $env->files;
         $ledger = $env->ledger();
+        $media = $env->media();
         $files = is_dir($target) && !is_link($target)
             ? (static function () use ($fs, $target): \Generator {
                 foreach (Tree::walk($fs, $target) as [$path, $isDir]) if (!$isDir) yield $path;
@@ -132,6 +134,7 @@ abstract class BaseJobType implements JobType
             : [$target];
         foreach ($files as $file) {
             $ledger->record($fs->relative($file), basename($file), (int)(@filesize($file) ?: 0), null, $ctx->owner());
+            $media->added($fs->relative($file));
             $ctx->checkpoint();
         }
     }

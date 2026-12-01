@@ -29,7 +29,7 @@ function thumbnail_source_fits(int $w, int $h): bool { return ThumbnailService::
 function thumbnail_orient(\GdImage $im, int $orientation): \GdImage { return ThumbnailService::orient($im, $orientation); }
 $checks['the route makes thumbnails through ThumbnailService'] =
     str_contains($index, "\$kept = \$thumbs->ensure(\$f, true)['path'];")
-    && str_contains($index, "return \$thumbs ??= new ThumbnailService(\$fs, dirname(__DIR__).'/storage/.thumbnails');");
+    && str_contains($index, "return \$thumbs ??= new ThumbnailService(\$fs, dirname(__DIR__).'/storage/.thumbnails',");
 
 // --- the decode guard ------------------------------------------------------
 $checks['a 10000x10000 declaration is refused'] = !thumbnail_source_fits(10000, 10000);

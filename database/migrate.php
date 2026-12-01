@@ -144,6 +144,32 @@ $pdo->exec("CREATE TABLE IF NOT EXISTS jobs (
  INDEX idx_jobs_user (user_id, created_at)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
 
+// The media catalogue (MediaLibrary): what each photo and video in the store
+// is. Every write keeps it in step from now on; the files already in the store
+// are described at the end of this script.
+$hadMedia = tableExists($pdo, 'media');
+$pdo->exec("CREATE TABLE IF NOT EXISTS media (
+ id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+ file_path TEXT NOT NULL,
+ path_hash CHAR(64) NOT NULL,
+ filename VARCHAR(255) NOT NULL,
+ original_filename VARCHAR(255) NOT NULL,
+ mime_type VARCHAR(127) NOT NULL,
+ media_type ENUM('image','video') NOT NULL,
+ file_size BIGINT UNSIGNED NOT NULL DEFAULT 0,
+ thumbnail_path TEXT NULL,
+ width INT UNSIGNED NULL,
+ height INT UNSIGNED NULL,
+ duration_ms BIGINT UNSIGNED NULL,
+ uploaded_at DATETIME NOT NULL,
+ file_mtime BIGINT NOT NULL DEFAULT 0,
+ UNIQUE KEY uq_media_path(path_hash),
+ INDEX idx_media_uploaded(uploaded_at, id),
+ INDEX idx_media_type_uploaded(media_type, uploaded_at, id),
+ INDEX idx_media_path(file_path(190))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
+if (!$hadMedia) echo "Created the media catalogue (media)\n";
+
 // Two-step verification: the one-time recovery codes of accounts that have it
 // on. Nothing reads them until an account turns the feature on, and every
 // account starts with it off. (Emailed codes wait in the session that asked
@@ -332,6 +358,34 @@ if ($count === 0) {
     $s = $pdo->prepare('INSERT INTO storage_servers (name, type, is_active, is_default, config) VALUES (?, ?, 1, 1, ?)');
     $s->execute(['Local Storage', 'local', json_encode(['path' => 'storage/files'], JSON_UNESCAPED_SLASHES)]);
     echo "Created default local storage server.\n";
+}
+
+/*
+ * The photos and videos already in the store get their catalogue rows here, so
+ * the catalogue covers every file uploaded before it existed -- each with the
+ * name it was uploaded under and its upload date where the upload ledger has
+ * them, its own name and modification time where it does not. Run again, this
+ * only checks: a file whose row is current costs a stat and a lookup.
+ * --skip-media leaves it to the background scan, or to php tools/media.php.
+ */
+if (in_array('--skip-media', array_slice($argv ?? [], 1), true)) {
+    echo "Skipped the media catalogue; the background scan fills it in, or run: php tools/media.php\n";
+} else {
+    try {
+        // The ledger's upload times are read as UTC, as the application reads them.
+        $pdo->exec("SET time_zone = '+00:00'");
+        $files = new CloudHub\Services\FileService($config);
+        $media = new CloudHub\Services\Media\MediaLibrary($pdo, $files,
+            new CloudHub\Services\ThumbnailService($files, dirname(__DIR__).'/storage/.thumbnails'), dirname(__DIR__));
+        echo "Cataloguing the photos and videos in the store...\n";
+        $seen = 0;
+        $c = $media->catalogueAll(static function () use (&$seen): void {
+            if (++$seen % 1000 === 0) echo "  $seen checked\n";
+        });
+        printf("Media catalogue: %d added, %d updated, %d already current, %d removed.\n", $c['added'], $c['updated'], $c['current'], $c['removed']);
+    } catch (Throwable $e) {
+        echo 'Could not catalogue the photos and videos now ('.$e->getMessage()."); the background scan will, or run: php tools/media.php\n";
+    }
 }
 
 echo "Cloud File Hub database migration complete.\n";

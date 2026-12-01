@@ -393,7 +393,9 @@ final class UploadService
         // symlinked, trailing-slash or /./ ROOT_DIR cut the string at the
         // wrong offset. relative() resolves the same root and asserts
         // containment while it is there.
-        return ['success'=>true,'name'=>basename($dest),'path'=>$this->files->relative($dest)];
+        // originalName: what the client called it, where a name already taken
+        // made the store save it as "name (1).ext".
+        return ['success'=>true,'name'=>basename($dest),'path'=>$this->files->relative($dest),'originalName'=>(string)$meta['name']];
     }
 
     /** Explicitly cancel an upload and remove all staged bytes. */

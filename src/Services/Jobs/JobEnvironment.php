@@ -8,6 +8,7 @@ use CloudHub\Repositories\ShareLinkRepository;
 use CloudHub\Repositories\StorageLedger;
 use CloudHub\Repositories\UserRepository;
 use CloudHub\Services\FileService;
+use CloudHub\Services\Media\MediaLibrary;
 use CloudHub\Services\StorageQuota;
 use CloudHub\Services\ThumbnailService;
 use PDO;
@@ -29,6 +30,7 @@ final class JobEnvironment
     private ?StorageLedger $ledger = null;
     private ?StorageQuota $quota = null;
     private ?ThumbnailService $thumbnails = null;
+    private ?MediaLibrary $media = null;
 
     public function __construct(
         public readonly array $config,
@@ -44,7 +46,13 @@ final class JobEnvironment
     public function ledger(): StorageLedger { return $this->ledger ??= new StorageLedger($this->db); }
     public function quota(): StorageQuota { return $this->quota ??= new StorageQuota($this->files, $this->config, $this->ledger(), $this->projectDir); }
     /** The thumbnails kept beside the store: the ones GET /api/thumbnail serves. */
-    public function thumbnails(): ThumbnailService { return $this->thumbnails ??= new ThumbnailService($this->files, $this->projectDir.'/storage/.thumbnails'); }
+    public function thumbnails(): ThumbnailService
+    {
+        return $this->thumbnails ??= new ThumbnailService($this->files, $this->projectDir.'/storage/.thumbnails',
+            fn(string $file) => $this->media()->thumbnailKept($file));
+    }
+    /** The media catalogue: what a task puts in the store is described in it (BaseJobType::recordOwnership()). */
+    public function media(): MediaLibrary { return $this->media ??= new MediaLibrary($this->db, $this->files, $this->thumbnails(), $this->projectDir); }
 
     /**
      * ROOT_DIR/.jobs, where every job keeps its staging and its output.

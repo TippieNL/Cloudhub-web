@@ -105,6 +105,36 @@ CREATE TABLE IF NOT EXISTS favorites (
  INDEX idx_favorite_path(file_path(190))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
+-- The media catalogue: one row per photo and video in the store, describing
+-- the file where it is (MediaLibrary). path_hash is SHA-256 of file_path, as
+-- for favorites. filename is its name now, original_filename the name it was
+-- uploaded with; width and height are as shown (turned by EXIF orientation or
+-- a video's rotation); duration_ms is a video's length; thumbnail_path is
+-- relative to the project and NULL until a thumbnail is kept; file_mtime is
+-- the file's modification time when it was described, so a changed file is
+-- described again. Times are UTC.
+CREATE TABLE IF NOT EXISTS media (
+ id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+ file_path TEXT NOT NULL,
+ path_hash CHAR(64) NOT NULL,
+ filename VARCHAR(255) NOT NULL,
+ original_filename VARCHAR(255) NOT NULL,
+ mime_type VARCHAR(127) NOT NULL,
+ media_type ENUM('image','video') NOT NULL,
+ file_size BIGINT UNSIGNED NOT NULL DEFAULT 0,
+ thumbnail_path TEXT NULL,
+ width INT UNSIGNED NULL,
+ height INT UNSIGNED NULL,
+ duration_ms BIGINT UNSIGNED NULL,
+ uploaded_at DATETIME NOT NULL,
+ file_mtime BIGINT NOT NULL DEFAULT 0,
+ UNIQUE KEY uq_media_path(path_hash),
+ INDEX idx_media_uploaded(uploaded_at, id),
+ INDEX idx_media_type_uploaded(media_type, uploaded_at, id),
+ -- Renames, moves and deletes find the rows under a path by prefix.
+ INDEX idx_media_path(file_path(190))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 -- Background jobs: long file operations (copying, archiving, extracting,
 -- purging, thumbnails, checksums, duplicate scans) run by tools/worker.php --
 -- or, where no CLI worker runs, by the request that queued them, after its

@@ -21,6 +21,7 @@ use CloudHub\Services\StorageQuota;
 use CloudHub\Services\ThumbnailService;
 use CloudHub\Services\ThumbnailScan;
 use CloudHub\Services\MediaProbe;
+use CloudHub\Services\Media\MediaLibrary;
 use CloudHub\Services\AuditLog;
 use CloudHub\Services\TwoFactor\Accounts as TwoFactorAccounts;
 use CloudHub\Services\TwoFactor\TwoFactor;
@@ -287,7 +288,19 @@ function purge_expired_trash_occasionally(FileService $fs, int $retentionDays): 
  */
 function thumbs(): ThumbnailService {
     static $thumbs; global $fs;
-    return $thumbs ??= new ThumbnailService($fs, dirname(__DIR__).'/storage/.thumbnails');
+    // Each thumbnail kept is recorded in the media catalogue as it happens.
+    return $thumbs ??= new ThumbnailService($fs, dirname(__DIR__).'/storage/.thumbnails',
+        static function (string $file): void { media()->thumbnailKept($file); });
+}
+
+/**
+* The media catalogue (CloudHub\Services\Media\MediaLibrary), sharing the
+* request's database connection. Every route below that writes, moves or
+* removes a file tells it, beside the ledger, share links and favorites.
+*/
+function media(): MediaLibrary {
+    static $media = null; global $fs;
+    return $media ??= new MediaLibrary(db(), $fs, thumbs(), dirname(__DIR__));
 }
 
 /**
@@ -1099,6 +1112,7 @@ if ($path === '/api/files/delete' && $method === 'DELETE') api_try(function()use
             shares_forget($rel);
             favorites()->forget($rel);
             thumbs()->removed($rel);
+            media()->removed($rel);
             AuditLog::write(db(), 'file.delete', 'success', ['path' => $rel, 'job' => $job['id']]);
             Http::json(['success' => true, 'trashed' => false, 'queued' => true, 'job' => $job, 'message' => 'Deleting in the background'], 202);
         }
@@ -1107,21 +1121,25 @@ if ($path === '/api/files/delete' && $method === 'DELETE') api_try(function()use
         shares_forget($rel);
         favorites()->forget($rel);
         thumbs()->removed($rel);
+        media()->removed($rel);
         AuditLog::write(db(), 'file.delete', 'success', ['path' => $rel]);
         return ['success' => true, 'trashed' => false, 'message' => 'Deleted permanently'];
     }
     // The ledger rows go with the trash entry, so a restore gives the bytes
     // back to whoever uploaded them rather than to nobody -- and so do the
-    // favorites, so a restore is a real undo. Share links do not: a link is a
-    // grant to someone else, and a delete is the moment to withdraw it.
+    // favorites, so a restore is a real undo, and the media catalogue's rows,
+    // so a restored photo keeps its original name and upload date. Share links
+    // do not: a link is a grant to someone else, and a delete is the moment to
+    // withdraw it.
     $trashed = $fs->relative($p);
-    $meta = $fs->trash($p, Auth::user()['username'] ?? null, ledger()->rowsUnder($trashed), favorites()->rowsUnder($trashed));
+    $meta = $fs->trash($p, Auth::user()['username'] ?? null, ledger()->rowsUnder($trashed), favorites()->rowsUnder($trashed), media()->rowsUnder($trashed));
     ledger()->forget($meta['originalPath']);
     shares_forget($meta['originalPath']);
     favorites()->forget($meta['originalPath']);
     // Made again if it is ever restored: a thumbnail is not worth keeping
     // for something in the trash, and the trash holds no mirror of its own.
     thumbs()->removed($meta['originalPath']);
+    media()->removed($meta['originalPath']);
     purge_expired_trash_occasionally($fs, (int)$config['trash_retention_days']);
     AuditLog::write(db(), 'file.trash', 'success', ['path' => $meta['originalPath'], 'id' => $meta['id']]);
     return ['success' => true, 'trashed' => true, 'id' => $meta['id'], 'message' => 'Moved to trash'];
@@ -1180,11 +1198,15 @@ $relocate = function(callable $apply, string $verb)use($fs, $config): array {
                 shares_relocate($fs->relative($source), $fs->relative($target));
                 favorites()->relocate($fs->relative($source), $fs->relative($target));
                 thumbs()->moved($fs->relative($source), $fs->relative($target));
+                media()->moved($fs->relative($source), $fs->relative($target));
             } else {
                 foreach ($fs->copiedFiles($target) as $copied) {
                     ledger()->record($fs->relative($copied), basename($copied),
                         (int)(filesize($copied)?:0), null, Auth::user()['id'] ?? null);
                 }
+                // A copy is a new file in the catalogue, described before its
+                // thumbnail arrives so that thumbnail lands on its row.
+                media()->addedTree($fs->relative($target));
                 // The same picture, so the same thumbnail rather than a decode.
                 thumbs()->copied($fs->relative($source), $fs->relative($target));
             }
@@ -1204,6 +1226,7 @@ $relocate = function(callable $apply, string $verb)use($fs, $config): array {
                     ledger()->record($fs->relative($copied), basename($copied),
                         (int)(filesize($copied)?:0), null, Auth::user()['id'] ?? null);
                 }
+                if (file_exists($target)) media()->addedTree($fs->relative($target));
             }
             $failed[] = ['path' => $rel, 'message' => $e->getMessage()];
         }
@@ -1338,6 +1361,49 @@ if ($path === '/api/favorites' && $method === 'DELETE') api_try(function()use($f
         'message' => 'Removed from favorites'];
 });
 /**
+* The media catalogue: every photo and video in the store, newest upload first.
+*
+*   GET /api/media                   a page of it: ?type=image|video, ?folder=
+*                                    (everything beneath it), ?limit= (1-500,
+*                                    default 100), ?offset=
+*   GET /api/media?path=/a/b.jpg     one file's row
+*   GET /api/media?id=12             one row by its id
+*
+* A read, open to every signed-in account the way a folder listing is. Rows
+* are described by MediaLibrary; see there for what each field means.
+*/
+if ($path === '/api/media' && $method === 'GET') api_try(function()use($fs) {
+    release_session_lock();
+    $library = media();
+    if (!$library->ready()) throw new RuntimeException('The media catalogue needs a database update: run php database/migrate.php on the server', 503);
+    $repo = $library->repository();
+
+    if (isset($_GET['id'])) {
+        $row = ctype_digit((string)$_GET['id']) ? $repo->byId((int)$_GET['id']) : null;
+        if ($row === null) throw new RuntimeException('That is not in the media catalogue', 404);
+        return ['media' => MediaLibrary::present($row)];
+    }
+    if (isset($_GET['path'])) {
+        $row = $repo->byPath($fs->relative($fs->existing((string)$_GET['path'])));
+        if ($row === null) throw new RuntimeException('That file is not in the media catalogue', 404);
+        return ['media' => MediaLibrary::present($row)];
+    }
+
+    $type = $_GET['type'] ?? null;
+    if ($type !== null && !in_array($type, ['image', 'video'], true)) throw new RuntimeException('type must be image or video', 400);
+    $folder = isset($_GET['folder']) ? $fs->existing((string)$_GET['folder']) : null;
+    if ($folder !== null && !is_dir($folder)) throw new RuntimeException('That is not a folder', 400);
+    $limit = max(1, min(\CloudHub\Repositories\MediaRepository::MAX_PAGE, (int)($_GET['limit'] ?? 100)));
+    $offset = max(0, (int)($_GET['offset'] ?? 0));
+    $filter = ['type' => $type, 'folder' => $folder === null ? null : $fs->relative($folder)];
+    return [
+        'media' => array_map([MediaLibrary::class, 'present'], $repo->page($filter, $limit, $offset)),
+        'total' => $repo->count($filter),
+        'limit' => $limit,
+        'offset' => $offset,
+    ];
+});
+/**
 * Trash.
 *
 * Listing is a read: anyone who could see a file before it was deleted can see
@@ -1419,7 +1485,9 @@ if ($path === '/api/duplicates/scan' && $method === 'DELETE') api_try(function()
 * its own lock, so a photo is decoded once whoever gets there first.
 */
 if ($path === '/api/thumbnails/scan') {
-    $thumbnailScan = fn(): ThumbnailScan => new ThumbnailScan($fs, thumbs(), dirname(__DIR__).'/storage/.cache');
+    // With the media catalogue, so the same background scan brings every
+    // file's catalogue row up to date -- the files uploaded before it too.
+    $thumbnailScan = fn(): ThumbnailScan => new ThumbnailScan($fs, thumbs(), dirname(__DIR__).'/storage/.cache', media());
 
     if ($method === 'GET') api_try(function()use($thumbnailScan) {
         release_session_lock();
@@ -1676,6 +1744,7 @@ if ($path === '/api/trash/restore' && $method === 'POST') api_try(function()use(
     ledger()->reattribute($restored['attribution'], $restored['originalPath'], $restored['path']);
     ledger()->sweep($fs);
     favorites()->reinstate($restored['favorites'], $restored['originalPath'], $restored['path']);
+    media()->reinstate($restored['media'], $restored['originalPath'], $restored['path']);
     // A restored photo gets its thumbnail back straight away; a restored
     // folder's are made as they are looked at, or by the next scan.
     if (is_file($fs->root().$restored['path']))thumbs()->afterReply([$fs->root().$restored['path']]);
@@ -1739,6 +1808,7 @@ if ($path === '/api/files/rename' && $method === 'POST') api_try(function()use($
     shares_relocate($from, $to);
     favorites()->relocate($from, $to);
     thumbs()->moved($from, $to);
+    media()->moved($from, $to);
     return ['success' => true, 'path' => $to, 'name' => basename($z),
         'message' => basename($z) === basename((string)($b['newPath']??''))
             ? 'Renamed successfully'
@@ -1797,6 +1867,9 @@ if ($path === '/api/uploads/complete' && $method === 'POST') api_try(function()u
     // Its thumbnail, made once the reply has gone. Whatever happens to that,
     // the upload has already succeeded: see ThumbnailService::afterReply().
     thumbs()->afterReply([$full]);
+    // Catalogued under the name it was sent with, which the store may have
+    // changed ("beach.jpg" saved as "beach (1).jpg").
+    media()->added((string)$done['path'], isset($done['originalName']) ? (string)$done['originalName'] : null);
     return $done;
 });
 if ($path === '/api/uploads/cancel' && $method === 'DELETE') api_try(function() {
@@ -1898,6 +1971,7 @@ if ($path === '/api/files/upload' && $method === 'POST') api_try(function()use($
             // Its thumbnail once the reply has gone -- asked for file by file,
             // so the ones saved before a later file is refused still get theirs.
             thumbs()->afterReply([$dest]);
+            media()->added($fs->relative($dest), $safe);
             $saved[] = basename($dest);
         }
         return ['success' => true,
@@ -2476,12 +2550,14 @@ if ($path === '/api/files/upload' && $method === 'POST') api_try(function()use($
         \CloudHub\Services\handle_webdav($fs, $config, $path, $method, [
             'attribution' => fn(string $rel): array => ledger()->rowsUnder($rel),
             'favorites' => fn(string $rel): array => favorites()->rowsUnder($rel),
+            'media' => fn(string $rel): array => media()->rowsUnder($rel),
             'fits' => function(int $bytes) use ($fs, $config): void { assert_upload_fits($fs, $config, $bytes); },
             'stored' => function(string $rel, int $bytes) use ($fs): void {
                 ledger()->record($rel, basename($rel), $bytes, null, Auth::user()['id'] ?? null);
                 // A WebDAV client often writes a file empty and fills it a
                 // moment later; afterReply() drops what the first write left.
                 thumbs()->afterReply([$fs->root().$rel]);
+                media()->added($rel);
                 AuditLog::write(db(), 'file.webdav.put', 'success', ['path' => $rel, 'bytes' => $bytes]);
             },
             'removed' => function(string $rel): void {
@@ -2489,6 +2565,7 @@ if ($path === '/api/files/upload' && $method === 'POST') api_try(function()use($
                 shares_forget($rel);
                 favorites()->forget($rel);
                 thumbs()->removed($rel);
+                media()->removed($rel);
                 AuditLog::write(db(), 'file.webdav.delete', 'success', ['path' => $rel]);
             },
             'moved' => function(string $from, string $to): void {
@@ -2496,6 +2573,7 @@ if ($path === '/api/files/upload' && $method === 'POST') api_try(function()use($
                 shares_relocate($from, $to);
                 favorites()->relocate($from, $to);
                 thumbs()->moved($from, $to);
+                media()->moved($from, $to);
                 AuditLog::write(db(), 'file.webdav.move', 'success', ['from' => $from, 'to' => $to]);
             },
         ]);
