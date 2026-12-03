@@ -180,6 +180,14 @@ header>nav a{padding:8px 12px;white-space:nowrap;flex:0 0 auto}
 .usage-columns{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px;margin-top:16px}
 .usage-block{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:14px}
 .usage-block h3{margin:0 0 8px}
+.storage-section{margin:24px 0 6px}
+.storage-section h3{margin:0}
+/* An option in a confirmation, such as dropping video frames with a rebuild:
+   a checkbox beside its words, not the full-width field the dialog's other
+   inputs are. Flex would otherwise override the hidden attribute. */
+.confirm-dialog .confirm-option{display:flex;gap:8px;align-items:flex-start;margin:0 0 16px}
+.confirm-dialog .confirm-option[hidden]{display:none}
+.confirm-dialog .confirm-option input{width:auto;margin:3px 0 0;flex:none}
 /* Paths can be long; the table scrolls inside its card rather than widening
    the page, and the label column keeps its own ellipsis. */
 .usage-table{width:100%;border-collapse:collapse;table-layout:fixed}

@@ -40,6 +40,8 @@ final class NoLockFs56
     public static bool $keepsTimes = true;
     /** Run once, just before the scan's claim is next removed or moved: another request, that instant. */
     public static ?Closure $meanwhile = null;
+    /** Told of every rename, before it happens: what a reader would find at that instant. */
+    public static ?Closure $renaming = null;
     private $fh = null;
     private $dh = null;
 
@@ -59,7 +61,12 @@ final class NoLockFs56
     // stream_lock() is intentionally absent.
     public function url_stat($path, $flags) { return @stat(self::real($path)) ?: false; }
     public function unlink($path) { self::meanwhile($path); return @unlink(self::real($path)); }
-    public function rename($from, $to) { self::meanwhile($from); return @rename(self::real($from), self::real($to)); }
+    public function rename($from, $to)
+    {
+        self::meanwhile($from);
+        if (self::$renaming !== null) (self::$renaming)($from, $to);
+        return @rename(self::real($from), self::real($to));
+    }
     private static function meanwhile(string $path): void
     {
         if (self::$meanwhile === null || !str_ends_with($path, '/thumbnail-scan.claim')) return;
@@ -397,6 +404,94 @@ fclose($lock);
 $checks['one scan at a time: a second caller is told it is busy'] = $busy['busy'] && $busy['done'];
 $checks['and anyone may read how far it got'] = $scan->progress()['found'] === $restarted['found'];
 
+/* --- rebuilding every thumbnail ----------------------------------------------------------- */
+
+// What no scan can see: a thumbnail that passes every check and is still not
+// its photo's -- made by code since fixed -- and a photo remembered as
+// unreadable that a decoder since fixed would read. Both stay as they are
+// through any number of ordinary scans; a rebuild is how they are put right.
+$library = glob($store.'/Library/*/*.jpg') ?: [];
+$wrongFor = $library[75];
+$wrongThumb = (string)$thumbs->current($wrongFor, true);
+copy($made['path'], $wrongThumb);
+touch($wrongThumb, filemtime($wrongFor));
+$cured = $image('/Photos/cured.jpg', 640, 480);
+$fingerprint($cured);
+file_put_contents($tree.'/Photos/cured.jpg.webp.failed', '{"status":415,"message":"This file is not a readable image"}');
+touch($tree.'/Photos/cured.jpg.webp.failed', filemtime($cured));
+clearstatcache();
+$ordinary = $scan->run(30.0, true);
+$checks['an ordinary scan cannot tell a wrong thumbnail from the right one'] = $ordinary['done'] && !$ordinary['rebuild']
+    && $size($wrongThumb)[0] === 512 && $thumbs->knownFailure($cured) !== null;
+
+$inodes = [];
+foreach ($library as $f) $inodes[$f] = fileinode((string)$thumbs->current($f));
+$gaps = 0;
+$slices = 0;
+do {
+    $p = $scan->run(0.02, false, $slices === 0);
+    $slices++;
+    // Asked for between slices, as a gallery would: every photo has one.
+    foreach ($library as $f) if ($thumbs->current($f, true) === null) $gaps++;
+} while (!$p['done'] && $slices < 10000);
+clearstatcache();
+$remade = count(array_filter($library, fn(string $f): bool => fileinode((string)$thumbs->current($f)) !== $inodes[$f]));
+$checks['a rebuild runs in short slices, as any scan does'] = $p['done'] && $p['rebuild'] && !$p['videos'] && $slices > 5;
+$checks['and makes every photo\'s thumbnail again, current or not'] =
+    count($library) === 250 && $remade === 250 && $p['generated'] >= 252;
+$checks['the wrong one among them'] = $size($wrongThumb)[0] === 96;
+$checks['and tries again a photo remembered as unreadable'] =
+    $thumbs->current($cured, true) !== null && $thumbs->knownFailure($cured) === null;
+$checks['while one still unreadable is remembered again'] = $thumbs->knownFailure($broken) !== null && $p['failed'] >= 2;
+$checks['galleries are served a thumbnail throughout, never a gap'] = $gaps === 0;
+$checks['videos keep the frames clients made'] =
+    $thumbs->current($video, true) !== null && $thumbs->current($clip, true) !== null && $p['valid'] >= 2;
+$checks['what a rebuild says adds up'] =
+    $p['processed'] === $p['found'] && $p['generated'] + $p['valid'] + $p['adopted'] + $p['failed'] + $p['skipped'] === $p['processed'];
+
+// Under way, a rebuild is what the scan is doing: the Android app's "Check
+// now" begins the scan again, and that must not throw the rebuild away.
+$partway = function () use ($scan): array {
+    $scan->run(0.0, false, true);
+    $tries = 0;
+    do { $p = $scan->run(0.005); } while ($p['found'] === 0 && !$p['done'] && ++$tries < 1000);
+    return $p;
+};
+$partial = $partway();
+$same = fn(array $a, array $b): bool => $a['rebuild'] && $b['rebuild'] && $a['startedAt'] === $b['startedAt']
+    && $a['phase'] === $b['phase'] && $a['found'] === $b['found'] && $a['processed'] === $b['processed'];
+$carried = $scan->run(0.0, true);
+$checks['beginning a scan again during a rebuild carries the rebuild on'] = !$partial['done'] && $same($partial, $carried);
+$joined = $scan->run(0.0, false, true);
+$checks['as does asking for a rebuild again'] = $same($partial, $joined);
+
+$stopped = $scan->stopRebuild();
+$afterStop = $scan->progress();
+$checks['a rebuild can be stopped where it is'] = $stopped === true && !$afterStop['rebuild'] && !$afterStop['done']
+    && $afterStop['processed'] === $joined['processed'] && $afterStop['startedAt'] === $joined['startedAt'];
+$checks['and stopping none is said to be'] = $scan->stopRebuild() === false;
+$settled = $scan->run(30.0);
+$checks['the scan then finishes as an ordinary one, making nothing already current'] =
+    $settled['done'] && !$settled['rebuild'] && $settled['generated'] === $joined['generated'];
+
+// Video frames too, asked for: the server cannot make them, so they are
+// dropped -- the mirror's and a first-layout one -- for clients to make again.
+mkdir($thumbs->legacyDir(), 0775, true);
+copy($made['path'], $thumbs->legacyPathFor($video, filemtime($video)));
+$dropping = $scan->run(30.0, false, true, true);
+clearstatcache();
+$checks['a rebuild can drop every video frame too'] = $dropping['done'] && $dropping['rebuild'] && $dropping['videos']
+    && !$thumbs->hasFrame($video) && !$thumbs->hasFrame($clip) && $dropping['removed'] >= 2
+    && $dropping['generated'] + $dropping['valid'] + $dropping['adopted'] + $dropping['failed'] + $dropping['skipped'] === $dropping['processed'];
+$checks['which the next client to show the video makes again'] =
+    $thumbs->storeFrame($clip, $whole) && $thumbs->current($clip, true) !== null;
+$keeping = $partway();
+$otherKind = $scan->run(0.0, false, true, true);
+$checks['a rebuild of the other kind begins again, rather than joining'] = !$keeping['videos'] && $keeping['found'] > 0
+    && $otherKind['rebuild'] && $otherKind['videos'] && $otherKind['phase'] === 'walk' && $otherKind['found'] === 0;
+$scan->stopRebuild();
+$scan->run(30.0);
+
 /* --- what this server adds ---------------------------------------------------------------- */
 
 // A listing row already says when each video changed, and the flag is read
@@ -494,6 +589,18 @@ $checks['of two that find a claim lapsed, the slower leaves the quicker\'s alone
     && glob($claim.'.*') === [];
 @unlink($claim);
 
+// A rebuild is stopped there the same way, holding the scan to do it -- and
+// not under a slice that holds it.
+$lockless->run(0.0, false, true);
+$checks['a rebuild is stopped where locks fail, too'] =
+    $lockless->stopRebuild() === true && !$lockless->progress()['rebuild'] && !file_exists($claim);
+$lockless->run(0.0, false, true);
+file_put_contents($claim, ($until = time() + 60).' someoneelse');
+$checks['but not while a slice there holds the scan'] = $lockless->stopRebuild(0.3) === null
+    && $lockless->progress()['rebuild'] && file_get_contents($claim) === $until.' someoneelse';
+unlink($claim);
+$lockless->stopRebuild();
+
 // Where locks do work, a failed one is still another slice's.
 $lock = fopen($base.'/cache/thumbnail-scan.lock', 'c');
 flock($lock, LOCK_EX);
@@ -508,6 +615,24 @@ $keptThere = $lockThumbs->ensure($store.'/Photos/icon.png');
 $checks['thumbnails are made and kept where locks fail'] = $keptThere['status'] === ThumbnailService::GENERATED
     && $lockThumbs->current($store.'/Photos/icon.png', true) === 'nolock56://thumbs/files/Photos/icon.png.webp'
     && $lockThumbs->ensure($store.'/Photos/icon.png', true)['status'] === ThumbnailService::VALID;
+
+// A rebuild never leaves a gallery without a thumbnail, even within a slice:
+// each new one replaces the old in one rename, rather than the old being
+// dropped first and the new one made after.
+$mirrorScan = new ThumbnailScan($fs, $lockThumbs, 'nolock56://thumbs-cache');
+$mirrorScan->run(30.0, true);
+$replacing = 0;
+$gapsWithin = 0;
+NoLockFs56::$renaming = function (string $from, string $to) use (&$replacing, &$gapsWithin): void {
+    if (!str_ends_with($to, '.webp') || !str_contains($to, '/files/')) return;
+    $replacing++;
+    clearstatcache();
+    if (!is_file(NoLockFs56::real($to))) $gapsWithin++;
+};
+$rebuiltThere = $mirrorScan->run(30.0, false, true);
+NoLockFs56::$renaming = null;
+$checks['and each is replaced in one rename, never dropped first'] = $rebuiltThere['done'] && $rebuiltThere['rebuild']
+    && $replacing >= 250 && $replacing === $rebuiltThere['generated'] && $gapsWithin === 0;
 
 /* --- storage that cannot keep a thumbnail ------------------------------------------------- */
 
@@ -590,11 +715,28 @@ $checks['video frames are kept in the mirror'] =
     && str_contains($index, 'if (thumbs()->current($f, true) !== null)return [\'success\' => true, \'stored\' => false];');
 $checks['the scan is a write, reading it is not'] =
     str_contains($index, "if (\$path === '/api/thumbnails/scan') {")
-    && str_contains($index, 'return $thumbnailScan()->run(ThumbnailScan::SLICE_SECONDS, !empty($body[\'restart\']));')
+    && str_contains($index, 'return $thumbnailScan()->run(ThumbnailScan::SLICE_SECONDS, !empty($body[\'restart\']), $rebuild, !empty($body[\'videos\']));')
     && !str_contains(substr($index, (int)strpos($index, '$writeExemptPost = '), 400), '/api/thumbnails/scan');
 // It writes only outside the store, so the listings cached before it stand.
 $checks['and changes nothing a listing shows'] = (bool)preg_match(
     "/\\\$cacheNeutralWrites = \[[^\]]*'\/api\/thumbnails\/scan'\];/", $index);
+$scanRoute = substr($index, (int)strpos($index, "if (\$path === '/api/thumbnails/scan') {"), 1800);
+$checks['beginning a rebuild is an administrator\'s, carrying one on is not'] =
+    str_contains($scanRoute, '$rebuild = !empty($body[\'rebuild\']);') && str_contains($scanRoute, 'if ($rebuild) Authorization::requireAdmin();')
+    && strpos($scanRoute, 'Authorization::requireAdmin();') < strpos($scanRoute, '$thumbnailScan()->run(');
+$checks['the Storage page rebuilds them as an administrator\'s task'] =
+    str_contains($app, "queueTask('thumbnails-rebuild', { videos: answer.option }")
+    && str_contains($jobs('JobTypes'), 'new RebuildThumbnailsJob(),')
+    && str_contains($jobs('RebuildThumbnailsJob'), "public function capability(array \$payload): string { return 'admin'; }")
+    && str_contains($jobs('RebuildThumbnailsJob'), '$scan = $ctx->env()->thumbnailScan();')
+    && str_contains($jobs('JobEnvironment'), "new ThumbnailScan(\$this->files, \$this->thumbnails(), \$this->projectDir.'/storage/.cache')");
+$markup = $read('views/pages/app.php');
+$checks['and every element it uses is on the page'] = array_filter(
+    ['rebuild-thumbnails', 'thumbnail-status', 'confirm-option', 'confirm-option-input', 'confirm-option-label'],
+    fn(string $id): bool => !str_contains($markup, 'id="'.$id.'"')) === [];
+$checks['the command line can rebuild, and stop one'] =
+    str_contains($read('tools/thumbnails.php'), '$p = $scan->run(30, $restart, $rebuild, $videos);')
+    && str_contains($read('tools/thumbnails.php'), '$stopped = $scan->stopRebuild(90.0);');
 $checks['the config says which format and that the scan is here'] =
     str_contains($index, "'thumbnailFormat' => ThumbnailService::FORMAT,")
     && str_contains($index, "'thumbnailScanSeconds' => ThumbnailScan::SLICE_SECONDS,");

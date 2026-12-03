@@ -1167,7 +1167,12 @@ document.addEventListener('keydown', e => {
     if (e.key === 'Escape' && !shareUI.overlay.hidden) closeShare();
 });
 
-function askConfirm(title, message, okText = 'Confirm') {
+/**
+ * Ask before doing something. Resolves false when cancelled. With `option`, the
+ * words of a checkbox shown unticked, it resolves { option: ticked } instead of
+ * true, so a caller that only tests the answer is unaffected.
+ */
+function askConfirm(title, message, okText = 'Confirm', option = '') {
     return new Promise(resolve => {
         const overlay = $('#confirm-overlay');
         const dialog = $('#confirm-dialog');
@@ -1175,12 +1180,15 @@ function askConfirm(title, message, okText = 'Confirm') {
         $('#confirm-title').textContent = title;
         $('#confirm-message').textContent = message;
         $('#confirm-ok').textContent = okText;
+        $('#confirm-option').hidden = !option;
+        $('#confirm-option-label').textContent = option;
+        $('#confirm-option-input').checked = false;
         overlay.hidden = false;
 
         const onCancel = () => finish(false);
         const onSubmit = e => {
             e.preventDefault();
-            finish(true);
+            finish(option ? { option: $('#confirm-option-input').checked } : true);
         };
         const finish = v => {
             overlay.hidden = true;
@@ -2584,6 +2592,65 @@ async function loadStorage(refresh = false) {
 
 $('#recalculate-usage').addEventListener('click', () => loadStorage(true));
 
+/* ---- Thumbnails: the whole-store scan, and rebuilding every thumbnail ----
+ *
+ * The status is the thumbnail scan's own report (GET /api/thumbnails/scan),
+ * which the Android app and tools/thumbnails.php advance too, so it is true
+ * whoever is driving the scan. "Rebuild all thumbnails" queues a task that
+ * runs a rebuild to the end on the server; it is cancelled from the Tasks
+ * page, which stops the rebuild. While one is under way this page looks again
+ * every few seconds, and stops looking once it is done or the page is left.
+ */
+let thumbnailTimer = 0;
+
+function thumbnailStatus(p) {
+    const n = (count, noun) => `${count} ${noun}${count === 1 ? '' : 's'}`;
+    if (!p.started) return 'No thumbnail scan has run yet. Thumbnails are made as photos are first shown.';
+    const what = p.rebuild ? (p.videos ? 'Rebuilding every thumbnail and dropping video frames' : 'Rebuilding every thumbnail') : 'Checking thumbnails';
+    if (!p.done) {
+        const step = p.phase === 'walk' ? `listing the store, ${n(p.found, 'file')} found so far`
+            : p.phase === 'make' ? `${p.processed} of ${p.found} done`
+            : 'removing what no longer belongs';
+        return `${what}: ${step}…`;
+    }
+    const parts = [`${p.generated} made`, `${p.valid + p.adopted} already current`];
+    if (p.failed) parts.push(`${p.failed} unreadable`);
+    if (p.skipped) parts.push(`${p.skipped} skipped`);
+    if (p.removed) parts.push(`${p.removed} removed`);
+    const when = p.finishedAt ? new Date(p.finishedAt).toLocaleString() : '';
+    return `Last ${p.rebuild ? 'rebuilt' : 'checked'} ${when}: ${n(p.found, 'file')} · ${parts.join(' · ')}.`;
+}
+
+async function loadThumbnailStatus() {
+    clearTimeout(thumbnailTimer);
+    if ($('#storage-page').hidden) return;
+    let p;
+    try {
+        p = await (await api('/api/thumbnails/scan')).json();
+    } catch (e) {
+        $('#thumbnail-status').textContent = e.message;
+        return;
+    }
+    $('#thumbnail-status').textContent = thumbnailStatus(p);
+    if (p.started && !p.done) thumbnailTimer = setTimeout(loadThumbnailStatus, 3000);
+}
+
+$('#rebuild-thumbnails').addEventListener('click', async () => {
+    const answer = await askConfirm('Rebuild all thumbnails',
+        'Every photo\'s thumbnail is made again from the photo, and photos marked unreadable are tried again. '
+        + 'Galleries keep showing the current thumbnails until each new one is ready. '
+        + 'This decodes every photo in the store, which can take hours on a large one; it runs on the server and can be cancelled from Tasks.',
+        'Rebuild', 'Also drop video frames (the next browser or phone to show each video makes its frame again)');
+    if (!answer) return;
+    try {
+        const job = await queueTask('thumbnails-rebuild', { videos: answer.option }, () => loadThumbnailStatus());
+        toast(`Queued: ${job.label}`);
+        setTimeout(loadThumbnailStatus, 1500);
+    } catch (x) {
+        toast(x.message);
+    }
+});
+
 /* ---- Duplicates ---------------------------------------------------------
  *
  * The scan runs as a background task, so it finishes with this page closed.
@@ -2944,6 +3011,8 @@ function taskResult(j) {
         case 'extract': return r.path ? `<p>Extracted ${r.files} file${r.files === 1 ? '' : 's'} into ${esc(r.path)}${r.skipped ? ` · ${r.skipped} link${r.skipped === 1 ? '' : 's'} skipped` : ''}</p>` : '';
         case 'purge': return r.files !== undefined ? `<p>${r.files} file${r.files === 1 ? '' : 's'} deleted</p>` : '';
         case 'thumbnails': return r.made !== undefined ? `<p>${r.made} made · ${r.existing} already there${r.skipped ? ` · ${r.skipped} skipped` : ''}</p>` : '';
+        case 'thumbnails-rebuild': return r.made !== undefined
+            ? `<p>${r.made} remade of ${r.found} file${r.found === 1 ? '' : 's'}${r.kept ? ` · ${r.kept} video frame${r.kept === 1 ? '' : 's'} kept` : ''}${r.failed ? ` · ${r.failed} unreadable` : ''}${r.skipped ? ` · ${r.skipped} skipped` : ''}${r.removed ? ` · ${r.removed} removed` : ''}</p>` : '';
         case 'duplicates': return r.groups !== undefined
             ? `<p>${r.groups} group${r.groups === 1 ? '' : 's'} of duplicates · ${fmt(r.reclaimable)} reclaimable · <a href="${esc(appUrl('/duplicates'))}">Review</a></p>` : '';
         case 'checksum': return r.files ? `<pre class="task-checksums">${r.files.map(f => `${esc(f.hash)}  ${esc(f.path)}`).join('\n')}</pre>` : '';
@@ -3092,6 +3161,7 @@ async function route() {
         await loadTrash();
     } else if (p === '/storage') {
         $('#storage-page').hidden = false;
+        loadThumbnailStatus();
         await loadStorage();
     } else if (p === '/duplicates') {
         $('#duplicates-page').hidden = false;

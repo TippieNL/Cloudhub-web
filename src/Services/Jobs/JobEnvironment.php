@@ -9,6 +9,7 @@ use CloudHub\Repositories\StorageLedger;
 use CloudHub\Repositories\UserRepository;
 use CloudHub\Services\FileService;
 use CloudHub\Services\StorageQuota;
+use CloudHub\Services\ThumbnailScan;
 use CloudHub\Services\ThumbnailService;
 use PDO;
 use RuntimeException;
@@ -45,6 +46,8 @@ final class JobEnvironment
     public function quota(): StorageQuota { return $this->quota ??= new StorageQuota($this->files, $this->config, $this->ledger(), $this->projectDir); }
     /** The thumbnails kept beside the store: the ones GET /api/thumbnail serves. */
     public function thumbnails(): ThumbnailService { return $this->thumbnails ??= new ThumbnailService($this->files, $this->projectDir.'/storage/.thumbnails'); }
+    /** The whole-store thumbnail scan: the one POST /api/thumbnails/scan and tools/thumbnails.php run. */
+    public function thumbnailScan(): ThumbnailScan { return new ThumbnailScan($this->files, $this->thumbnails(), $this->projectDir.'/storage/.cache'); }
 
     /**
      * ROOT_DIR/.jobs, where every job keeps its staging and its output.

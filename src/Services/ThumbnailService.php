@@ -317,11 +317,16 @@ final class ThumbnailService
      * are the server's (no GD, a full disk) are not recorded: they can pass.
      * One made but not kept is CANNOT_KEEP, saying why (see put()).
      *
+     * $remake makes it again whatever is kept -- a current thumbnail, or a
+     * marker saying the file could not be read -- for a rebuild (see
+     * ThumbnailScan). The new one replaces the old in one rename, so a gallery
+     * asking meanwhile is served one or the other, never nothing.
+     *
      * @return array{status:string,path:string}
      */
-    public function ensure(string $file, bool $verify = false): array
+    public function ensure(string $file, bool $verify = false, bool $remake = false): array
     {
-        $existing = $this->current($file, $verify);
+        $existing = $remake ? null : $this->current($file, $verify);
         if ($existing !== null) return ['status' => self::VALID, 'path' => $existing];
 
         $ext = self::extensionOf($file);
@@ -334,7 +339,7 @@ final class ThumbnailService
         if (!self::canDecode($ext)) {
             throw new RuntimeException('This server cannot read .'.$ext.' images', 415);
         }
-        $failure = $this->knownFailure($file);
+        $failure = $remake ? null : $this->knownFailure($file);
         if ($failure !== null) throw new RuntimeException($failure['message'], $failure['status']);
 
         $thumb = $this->pathForFile($file);
@@ -342,8 +347,8 @@ final class ThumbnailService
 
         // One maker per thumbnail: a gallery, a second device and the scan can
         // all ask for the same new photo at once, and only one need decode it.
-        return $this->locked($thumb, function () use ($file, $thumb, $verify): array {
-            $existing = $this->current($file, $verify);
+        return $this->locked($thumb, function () use ($file, $thumb, $verify, $remake): array {
+            $existing = $remake ? null : $this->current($file, $verify);
             if ($existing !== null) return ['status' => self::VALID, 'path' => $existing];
 
             clearstatcache(true, $file);
@@ -566,6 +571,25 @@ final class ThumbnailService
         }
     }
 
+    /**
+     * Drop what is kept for one file that is still in the store: its
+     * thumbnail or video frame, the marker saying it could not be read, and a
+     * video's frame still in the first layout. Made again when next asked for
+     * -- a video's frame by the next browser or phone that shows it, as the
+     * server has no video decoder. True when anything was there.
+     *
+     * Holding the thumbnail's lock, so one being made at that moment is
+     * finished first and then dropped, rather than stored after this.
+     */
+    public function forget(string $file): bool
+    {
+        $thumb = $this->pathForFile($file);
+        $dropped = $thumb !== null && $this->locked($thumb, fn(): bool => $this->drop($thumb));
+        $mtime = @filemtime($file);
+        if (self::isVideo($file) && $mtime !== false && @unlink($this->legacyPathFor($file, $mtime))) $dropped = true;
+        return $dropped;
+    }
+
     /** A file or folder gone from the store: its thumbnails go too. */
     public function removed(string $relative): void
     {
@@ -603,13 +627,7 @@ final class ThumbnailService
             // Taken even when there is nothing yet: what a maker holding it is
             // about to store is exactly what has to go.
             $thumb = $this->pathForFile($file);
-            if ($thumb !== null) {
-                $this->locked($thumb, function () use ($thumb): void {
-                    @unlink($thumb);
-                    @unlink($thumb.self::FAILED);
-                    clearstatcache(true, $thumb);
-                });
-            }
+            if ($thumb !== null) $this->locked($thumb, fn(): bool => $this->drop($thumb));
             if (self::isImage($file)) $this->queued[$file] = true;
         }
         if ($this->hooked || !$this->queued) return;
@@ -686,6 +704,15 @@ final class ThumbnailService
         if ($why !== null) @unlink($tmp);
         clearstatcache(true, $thumb);
         return $why;
+    }
+
+    /** Remove a thumbnail and its marker; true when either was there. Call holding its lock. */
+    private function drop(string $thumb): bool
+    {
+        $dropped = @unlink($thumb);
+        $dropped = @unlink($thumb.self::FAILED) || $dropped;
+        clearstatcache(true, $thumb);
+        return $dropped;
     }
 
     /** A name beside $path to write it under first. See TEMP_SUFFIX_LENGTH. */
