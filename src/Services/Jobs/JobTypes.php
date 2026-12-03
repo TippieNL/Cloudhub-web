@@ -31,6 +31,7 @@ final class JobTypes
             new ExtractJob(),
             new PurgeJob(),
             new ThumbnailsJob(),
+            new RebuildThumbnailsJob(),
             new DuplicatesJob(),
             new ChecksumJob(),
         );

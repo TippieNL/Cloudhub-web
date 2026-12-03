@@ -10,6 +10,7 @@ use CloudHub\Repositories\UserRepository;
 use CloudHub\Services\FileService;
 use CloudHub\Services\Media\MediaLibrary;
 use CloudHub\Services\StorageQuota;
+use CloudHub\Services\ThumbnailScan;
 use CloudHub\Services\ThumbnailService;
 use PDO;
 use RuntimeException;
@@ -53,6 +54,11 @@ final class JobEnvironment
     }
     /** The media catalogue: what a task puts in the store is described in it (BaseJobType::recordOwnership()). */
     public function media(): MediaLibrary { return $this->media ??= new MediaLibrary($this->db, $this->files, $this->thumbnails(), $this->projectDir); }
+    /**
+     * The whole-store thumbnail scan: the one POST /api/thumbnails/scan and
+     * tools/thumbnails.php run, with the media catalogue's pass, as theirs has.
+     */
+    public function thumbnailScan(): ThumbnailScan { return new ThumbnailScan($this->files, $this->thumbnails(), $this->projectDir.'/storage/.cache', $this->media()); }
 
     /**
      * ROOT_DIR/.jobs, where every job keeps its staging and its output.

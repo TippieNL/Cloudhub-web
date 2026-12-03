@@ -14,7 +14,7 @@ use RuntimeException;
  * fine for a photo uploaded today and slow for the ten thousand that were
  * there before thumbnails were kept: every folder is a cold cache the first
  * time it is opened. This works through the store ahead of anyone looking, in
- * three passes, each resumable from where the last slice stopped:
+ * four passes, each resumable from where the last slice stopped:
  *
  *  - walk: list every image and video, a folder at a time, into a file on
  *    disk -- so a store of a million photos costs a file of their names, not a
@@ -34,6 +34,18 @@ use RuntimeException;
  *
  * Paths are written down URL-encoded, one to a line: a file name may hold any
  * byte but "/" and NUL, which JSON cannot carry and a newline would split.
+ *
+ * A rebuild is the same four passes, except that make remakes every image's
+ * thumbnail from its photo, current or not, and decodes again the photos
+ * remembered as unreadable -- for when the thumbnails kept are not the ones
+ * this code would make: made before a fix, or by a build whose output has
+ * changed without the format being raised. Each is replaced in one rename,
+ * so the galleries are served the old one until the new one is in its place,
+ * rather than nothing; asked for, it also drops every video frame, which the
+ * next browser or phone to show the video makes again. Once a rebuild is under
+ * way it is what the scan is doing: carrying on, or beginning again, carries
+ * the rebuild on rather than throwing away what it has done, until it is done
+ * or stopped (see stopRebuild()).
  *
  * One scan at a time, whoever asks: a slice holds the scan (see hold()), and a
  * second caller is told the scan is busy and shown how far it has got.
@@ -102,8 +114,13 @@ final class ThumbnailScan
      * it a scan in progress is continued, and a finished one is begun again
      * only once it is FRESH_SECONDS old -- so a client may ask on every start
      * and cost the server nothing on most of them.
+     *
+     * $rebuild begins a rebuild, unless one of the same kind is already under
+     * way, which is carried on instead: asking twice does the work once.
+     * $videos makes it one that drops every video frame too. A rebuild under
+     * way is not ended by $restart, which carries it on.
      */
-    public function run(float $seconds, bool $restart = false): array
+    public function run(float $seconds, bool $restart = false, bool $rebuild = false, bool $videos = false): array
     {
         $held = $this->hold($seconds);
         if ($held === null) return $this->report($this->load(), true);
@@ -111,7 +128,9 @@ final class ThumbnailScan
             $state = $this->load();
             $stale = $state !== null && $state['phase'] === 'done'
                 && time() - (int)$state['finishedTs'] > self::FRESH_SECONDS;
-            if ($restart || $state === null || $stale) $state = $this->begin();
+            $rebuilding = $state !== null && $state['rebuild'] && $state['phase'] !== 'done';
+            if ($rebuild && !($rebuilding && $state['videos'] === $videos)) $state = $this->begin(true, $videos);
+            elseif (!$rebuilding && ($restart || $state === null || $stale)) $state = $this->begin(false, false);
 
             $deadline = microtime(true) + max(0.0, $seconds);
             while ($state['phase'] !== 'done' && microtime(true) < $deadline) {
@@ -125,6 +144,35 @@ final class ThumbnailScan
             }
             $this->save($state);
             return $this->report($state, false);
+        } finally {
+            $this->release($held);
+        }
+    }
+
+    /**
+     * Stop a rebuild under way: the scan carries on from where it got to as an
+     * ordinary one, which makes only what is missing, stale or damaged. What
+     * the rebuild has remade stays; what it has not reached keeps the
+     * thumbnail it had. True when a rebuild was stopped.
+     *
+     * Waits up to $wait seconds for a slice running elsewhere to give the scan
+     * back. Null when it did not: that slice carries the rebuild on, and so
+     * does the next, until this is asked again.
+     */
+    public function stopRebuild(float $wait = 0.0): ?bool
+    {
+        $deadline = microtime(true) + max(0.0, $wait);
+        while (($held = $this->hold(1.0)) === null) {
+            if (microtime(true) >= $deadline) return null;
+            usleep(250_000);
+        }
+        try {
+            $state = $this->load();
+            if ($state === null || !$state['rebuild'] || $state['phase'] === 'done') return false;
+            $state['rebuild'] = false;
+            $state['videos'] = false;
+            $this->save($state);
+            return true;
         } finally {
             $this->release($held);
         }
@@ -233,7 +281,7 @@ final class ThumbnailScan
         if (str_ends_with((string)@file_get_contents($this->claimFile), ' '.$what)) @unlink($this->claimFile);
     }
 
-    private function begin(): array
+    private function begin(bool $rebuild, bool $videos): array
     {
         if (@file_put_contents($this->listFile, '') === false) {
             throw new RuntimeException('Unable to start the thumbnail scan', 500);
@@ -241,6 +289,8 @@ final class ThumbnailScan
         return [
             'version' => self::VERSION,
             'phase' => 'walk',
+            'rebuild' => $rebuild,
+            'videos' => $rebuild && $videos,
             'startedAt' => gmdate('c'),
             'finishedAt' => null,
             'finishedTs' => 0,
@@ -352,7 +402,14 @@ final class ThumbnailScan
                 $rel = rawurldecode(rtrim($line, "\r\n"));
                 if ($rel === '' || $rel === '/') continue;
                 $state['processed']++;
-                $state['counts'][$this->one($root.$rel)]++;
+                $file = $root.$rel;
+                if ($state['videos'] && ThumbnailService::isVideo($file)) {
+                    // Dropped, not made: a video's frame comes from a client.
+                    if ($this->thumbs->forget($file)) $state['counts']['removed']++;
+                    $state['counts']['skipped']++;
+                    continue;
+                }
+                $state['counts'][$this->one($file, $state['rebuild'])]++;
             }
         } finally {
             fclose($in);
@@ -374,8 +431,11 @@ final class ThumbnailScan
      * is the server's storage, and the next photo would fail the same way --
      * counting each as unreadable told the app's Settings that every photo was
      * damaged. The thumbnails made before it stay made.
+     *
+     * In a rebuild every image is made again, current or not, and so is one
+     * remembered as unreadable. A video keeps its frame.
      */
-    private function one(string $file): string
+    private function one(string $file, bool $rebuild): string
     {
         if (!is_file($file)) return 'skipped';
         if (ThumbnailService::isVideo($file)) {
@@ -386,7 +446,7 @@ final class ThumbnailScan
             return 'skipped';
         }
         try {
-            return $this->thumbs->ensure($file, true)['status'] === ThumbnailService::GENERATED ? 'generated' : 'valid';
+            return $this->thumbs->ensure($file, true, $rebuild)['status'] === ThumbnailService::GENERATED ? 'generated' : 'valid';
         } catch (RuntimeException $e) {
             if ($e->getCode() === ThumbnailService::CANNOT_KEEP) throw $e;
             if (in_array($e->getCode(), [415, 422], true)) return 'failed';
@@ -475,6 +535,9 @@ final class ThumbnailScan
             || !in_array($state['phase'] ?? null, self::PHASES, true)) {
             return null;
         }
+        // Absent from a scan recorded before rebuilds: an ordinary one.
+        $state['rebuild'] = (bool)($state['rebuild'] ?? false);
+        $state['videos'] = $state['rebuild'] && (bool)($state['videos'] ?? false);
         $state['counts'] = array_merge(self::COUNTS, array_map('intval', (array)($state['counts'] ?? [])));
         $state['media'] = array_merge(self::MEDIA_COUNTS, array_map('intval', array_intersect_key((array)($state['media'] ?? []), self::MEDIA_COUNTS)));
         foreach (['catalogueOffset', 'pruneAfter'] as $key) $state[$key] = (int)($state[$key] ?? 0);
@@ -502,6 +565,8 @@ final class ThumbnailScan
             'done' => ($state['phase'] ?? null) === 'done',
             'busy' => $busy,
             'phase' => $state['phase'] ?? null,
+            'rebuild' => (bool)($state['rebuild'] ?? false),
+            'videos' => (bool)($state['videos'] ?? false),
             'found' => (int)($state['found'] ?? 0),
             'processed' => (int)($state['processed'] ?? 0),
             'generated' => $counts['generated'],
@@ -516,6 +581,8 @@ final class ThumbnailScan
             'startedAt' => $state['startedAt'] ?? null,
             'finishedAt' => $state['finishedAt'] ?? null,
             'format' => ThumbnailService::FORMAT,
+            // False: this PHP cannot make an image thumbnail at all (ThumbnailService::NO_GD).
+            'gd' => extension_loaded('gd'),
         ];
     }
 }

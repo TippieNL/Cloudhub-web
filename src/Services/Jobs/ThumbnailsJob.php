@@ -28,6 +28,8 @@ final class ThumbnailsJob extends BaseJobType
 
     public function prepare(array $params, JobEnvironment $env, array $user): array
     {
+        // Refused here rather than queued to fail: the page is told why at once.
+        if (!extension_loaded('gd')) throw new RuntimeException(ThumbnailService::NO_GD, 503);
         $folder = self::existingFolder($params['path'] ?? '/', $env->files);
         return [
             'label' => $folder === '/' ? 'Make thumbnails for the whole store' : 'Make thumbnails in "'.basename($folder).'"',
@@ -38,7 +40,7 @@ final class ThumbnailsJob extends BaseJobType
 
     public function run(JobContext $ctx): array
     {
-        if (!extension_loaded('gd')) throw new RuntimeException('Thumbnails need the PHP GD extension', 503);
+        if (!extension_loaded('gd')) throw new RuntimeException(ThumbnailService::NO_GD, 503);
         $env = $ctx->env();
         $fs = $env->files;
         $thumbs = $env->thumbnails();

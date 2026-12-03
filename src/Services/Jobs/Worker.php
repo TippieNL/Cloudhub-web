@@ -134,6 +134,8 @@ final class Worker
             $owner === null || !$owner['isActive'] => 'The account that queued this task no longer exists or has been disabled',
             $type->capability((array)$job['payload']) === 'write' && !in_array($owner['role'], ['editor', 'admin'], true)
                 => 'The account that queued this task no longer has permission to make changes',
+            $type->capability((array)$job['payload']) === 'admin' && $owner['role'] !== 'admin'
+                => 'The account that queued this task is no longer an administrator',
             $type->writesStore((array)$job['payload']) && (bool)$this->env->config['read_only'] => 'Server is in read-only mode',
             default => null,
         };

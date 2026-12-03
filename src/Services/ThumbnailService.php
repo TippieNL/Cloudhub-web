@@ -112,9 +112,10 @@ final class ThumbnailService
      * @param string $base the thumbnail directory, `storage/.thumbnails`
      * @param ?\Closure $kept called with a file's absolute path each time a
      *        thumbnail is kept for it -- made, contributed, carried over from
-     *        the first layout or copied -- so the media catalogue can say where
-     *        it is (MediaLibrary::thumbnailKept()). A failure in it is logged
-     *        and never fails the thumbnail.
+     *        the first layout or copied -- and when forget() drops one, so the
+     *        media catalogue can say where it is, or that there is none
+     *        (MediaLibrary::thumbnailKept() reads which). A failure in it is
+     *        logged and never fails the thumbnail.
      */
     public function __construct(private FileService $fs, string $base, private ?\Closure $kept = null)
     {
@@ -145,6 +146,16 @@ final class ThumbnailService
     {
         return in_array(self::extensionOf($path), self::VIDEO_EXTENSIONS, true);
     }
+
+    /**
+     * Why nothing that makes image thumbnails can run here: no GD in the PHP
+     * that serves this site. Said before work is queued rather than after it
+     * fails -- a task begun without GD fails at once, and a scan without it
+     * calls every photo "skipped". The PHP a site runs under is often not the
+     * one on the command line: it is the site's PHP that needs GD.
+     */
+    public const NO_GD = 'This server\'s PHP does not have the GD extension loaded, so it cannot make image thumbnails. '
+        .'Enable GD in PHP\'s configuration (php.ini) and restart PHP.';
 
     /** Whether this server's GD reads files with this extension. */
     public static function canDecode(string $extension): bool
@@ -322,11 +333,16 @@ final class ThumbnailService
      * are the server's (no GD, a full disk) are not recorded: they can pass.
      * One made but not kept is CANNOT_KEEP, saying why (see put()).
      *
+     * $remake makes it again whatever is kept -- a current thumbnail, or a
+     * marker saying the file could not be read -- for a rebuild (see
+     * ThumbnailScan). The new one replaces the old in one rename, so a gallery
+     * asking meanwhile is served one or the other, never nothing.
+     *
      * @return array{status:string,path:string}
      */
-    public function ensure(string $file, bool $verify = false): array
+    public function ensure(string $file, bool $verify = false, bool $remake = false): array
     {
-        $existing = $this->current($file, $verify);
+        $existing = $remake ? null : $this->current($file, $verify);
         if ($existing !== null) return ['status' => self::VALID, 'path' => $existing];
 
         $ext = self::extensionOf($file);
@@ -334,12 +350,12 @@ final class ThumbnailService
             throw new RuntimeException('Not a supported thumbnail type', 400);
         }
         if (!extension_loaded('gd')) {
-            throw new RuntimeException('GD extension is required for image thumbnails', 503);
+            throw new RuntimeException(self::NO_GD, 503);
         }
         if (!self::canDecode($ext)) {
             throw new RuntimeException('This server cannot read .'.$ext.' images', 415);
         }
-        $failure = $this->knownFailure($file);
+        $failure = $remake ? null : $this->knownFailure($file);
         if ($failure !== null) throw new RuntimeException($failure['message'], $failure['status']);
 
         $thumb = $this->pathForFile($file);
@@ -347,8 +363,8 @@ final class ThumbnailService
 
         // One maker per thumbnail: a gallery, a second device and the scan can
         // all ask for the same new photo at once, and only one need decode it.
-        $made = $this->locked($thumb, function () use ($file, $thumb, $verify): array {
-            $existing = $this->current($file, $verify);
+        $made = $this->locked($thumb, function () use ($file, $thumb, $verify, $remake): array {
+            $existing = $remake ? null : $this->current($file, $verify);
             if ($existing !== null) return ['status' => self::VALID, 'path' => $existing];
 
             clearstatcache(true, $file);
@@ -578,6 +594,27 @@ final class ThumbnailService
         }
     }
 
+    /**
+     * Drop what is kept for one file that is still in the store: its
+     * thumbnail or video frame, the marker saying it could not be read, and a
+     * video's frame still in the first layout. Made again when next asked for
+     * -- a video's frame by the next browser or phone that shows it, as the
+     * server has no video decoder. True when anything was there.
+     *
+     * Holding the thumbnail's lock, so one being made at that moment is
+     * finished first and then dropped, rather than stored after this.
+     */
+    public function forget(string $file): bool
+    {
+        $thumb = $this->pathForFile($file);
+        $dropped = $thumb !== null && $this->locked($thumb, fn(): bool => $this->drop($thumb));
+        $mtime = @filemtime($file);
+        if (self::isVideo($file) && $mtime !== false && @unlink($this->legacyPathFor($file, $mtime))) $dropped = true;
+        // The catalogue's row stops naming a thumbnail that is no longer there.
+        if ($dropped) $this->announce($file);
+        return $dropped;
+    }
+
     /** A file or folder gone from the store: its thumbnails go too. */
     public function removed(string $relative): void
     {
@@ -615,13 +652,7 @@ final class ThumbnailService
             // Taken even when there is nothing yet: what a maker holding it is
             // about to store is exactly what has to go.
             $thumb = $this->pathForFile($file);
-            if ($thumb !== null) {
-                $this->locked($thumb, function () use ($thumb): void {
-                    @unlink($thumb);
-                    @unlink($thumb.self::FAILED);
-                    clearstatcache(true, $thumb);
-                });
-            }
+            if ($thumb !== null) $this->locked($thumb, fn(): bool => $this->drop($thumb));
             if (self::isImage($file)) $this->queued[$file] = true;
         }
         if ($this->hooked || !$this->queued) return;
@@ -672,7 +703,7 @@ final class ThumbnailService
 
     /* ---- plumbing ---------------------------------------------------------- */
 
-    /** Tell whoever asked (see the constructor) that $file has a thumbnail kept now. */
+    /** Tell whoever asked (see the constructor) that what is kept for $file has changed. */
     private function announce(string $file): void
     {
         if ($this->kept === null) return;
@@ -709,6 +740,15 @@ final class ThumbnailService
         if ($why !== null) @unlink($tmp);
         clearstatcache(true, $thumb);
         return $why;
+    }
+
+    /** Remove a thumbnail and its marker; true when either was there. Call holding its lock. */
+    private function drop(string $thumb): bool
+    {
+        $dropped = @unlink($thumb);
+        $dropped = @unlink($thumb.self::FAILED) || $dropped;
+        clearstatcache(true, $thumb);
+        return $dropped;
     }
 
     /** A name beside $path to write it under first. See TEMP_SUFFIX_LENGTH. */

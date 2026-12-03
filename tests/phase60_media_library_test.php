@@ -196,6 +196,25 @@ $checks['a scan recorded before the catalogue existed is begun again'] = $scan->
 $plain = (new ThumbnailScan($fs, $thumbs, $work.'/storage/.cache2'))->run(30, true);
 $checks['without a catalogue the scan is what it was'] = $plain['done'] && $plain['media']['added'] === 0;
 
+// --- a rebuild ---------------------------------------------------------------------------------
+$put('/scan/clip.mp4', $video);
+$media->added('/scan/clip.mp4');
+$frame = (static function (): string {
+    $im = imagecreatetruecolor(8, 8);
+    ob_start();
+    imagewebp($im);
+    return (string)ob_get_clean();
+})();
+$checks['a video frame a client sends is on the row'] = $thumbs->storeFrame($store.'/scan/clip.mp4', $frame)
+    && ($row('/scan/clip.mp4')['thumbnail_path'] ?? null) === 'storage/.thumbnails/files/scan/clip.mp4.webp';
+$rebuilt = $scan->run(30, false, true, true);
+$clipRow = $row('/scan/clip.mp4');
+$checks['a rebuild that drops video frames takes them off the rows'] = $rebuilt['done'] && $rebuilt['rebuild'] && $rebuilt['videos']
+    && $clipRow !== null && $clipRow['thumbnail_path'] === null && $thumbs->current($store.'/scan/clip.mp4') === null;
+$checks['and the photos it remakes stay on theirs, after its catalogue pass'] = $rebuilt['generated'] >= 1
+    && ($row('/scan/new.jpg')['thumbnail_path'] ?? null) === 'storage/.thumbnails/files/scan/new.jpg.webp'
+    && $rebuilt['media']['current'] + $rebuilt['media']['updated'] >= 2;
+
 // --- no table, no trouble ----------------------------------------------------------------
 $bare = new PDO('sqlite::memory:', null, null, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
 $none = new MediaLibrary($bare, $fs, $thumbs, $work);
@@ -223,6 +242,11 @@ $checks['and the trash keeps its rows, WebDAV\'s too'] = str_contains($index, 'm
     && str_contains($index, "'media' => fn(string \$rel): array => media()->rowsUnder(\$rel),")
     && substr_count($dav, '$media?$media(') === 2;
 $checks['the scan the app drives keeps the catalogue'] = str_contains($index, "new ThumbnailScan(\$fs, thumbs(), dirname(__DIR__).'/storage/.cache', media())");
+$checks['so does the rebuild task\'s, which shows the catalogue pass, as the Storage page does'] =
+    str_contains((string)file_get_contents($root.'/src/Services/Jobs/JobEnvironment.php'),
+        "new ThumbnailScan(\$this->files, \$this->thumbnails(), \$this->projectDir.'/storage/.cache', \$this->media())")
+    && str_contains((string)file_get_contents($root.'/src/Services/Jobs/RebuildThumbnailsJob.php'), "'Cataloguing photos and videos'")
+    && str_contains((string)file_get_contents($root.'/public/assets/js/app.js'), "p.phase === 'catalogue' ? `cataloguing photos and videos");
 $checks['GET /api/media is a read'] = str_contains($index, "\$path === '/api/media' && \$method === 'GET'");
 
 // --- tidy up --------------------------------------------------------------------------------

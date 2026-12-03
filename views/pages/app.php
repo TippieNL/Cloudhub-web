@@ -167,6 +167,7 @@ $uploadSizeHelp = $maxUploadMb >= 1024
             <form id="confirm-dialog" class="confirm-dialog">
                 <h2 id="confirm-title">Confirm action</h2>
                 <p id="confirm-message"></p>
+                <label id="confirm-option" class="confirm-option" hidden><input id="confirm-option-input" type="checkbox"> <span id="confirm-option-label"></span></label>
                 <div class="modal-actions">
                     <button id="confirm-cancel" type="button">Cancel</button>
                     <button id="confirm-ok" class="danger-button" type="submit">Confirm</button>
@@ -404,6 +405,11 @@ $uploadSizeHelp = $maxUploadMb >= 1024
             <p id="usage-note" class="muted"></p>
             <div id="usage-summary"></div>
             <div id="usage-detail" class="usage-columns"></div>
+            <div class="toolbar storage-section">
+                <h3>Thumbnails</h3>
+                <button id="rebuild-thumbnails" type="button">Rebuild all thumbnails</button>
+            </div>
+            <p id="thumbnail-status" class="muted" role="status" aria-live="polite"></p>
         </section>
         <section id="duplicates-page" hidden>
             <div class="toolbar">

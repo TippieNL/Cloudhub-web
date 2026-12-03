@@ -385,14 +385,19 @@ function api_try(callable $fn): never {
             419 => 'CSRF_FAILED',
             422 => 'VALIDATION_FAILED',
             429 => 'RATE_LIMITED',
+            503 => 'NOT_AVAILABLE',
             507 => 'INSUFFICIENT_STORAGE'];
         /*
          * 5xx messages are hidden because they can carry internal detail, but a
          * status that appears in this map was chosen deliberately and its
          * message is written for the user. 507 ("you are over quota") is
          * useless as "an internal server error occurred" -- the caller cannot
-         * act on what they are not told.
+         * act on what they are not told. So is 503, which this code raises
+         * only to say what the server is missing (PHP's GD or zip extension,
+         * a database update) and how to add it. A database error carries no
+         * such message, whatever its code turns into here.
          */
+        if ($e instanceof PDOException && $status === 503) $status = 500;
         $known = isset($codes[$status]);
         $msg = ($status >= 500 && !$known)?'An internal server error occurred':$e->getMessage();
         if ($status >= 500)error_log('['.Http::requestId().'] '.$e->getMessage());
@@ -543,6 +548,14 @@ function queue_runner(array $config): string {
     if ($mode === 'inline' && $canInline) return 'inline';
     if (worker_registry()->alive('cli') !== []) return 'cli';
     return $canInline ? 'inline' : 'none';
+}
+/**
+* The role a task's type needs (JobType::capability), asked of the account
+* queueing it or retrying it. The worker asks the owner again when it runs.
+*/
+function require_capability(string $capability): void {
+    if ($capability === 'admin') Authorization::requireAdmin();
+    elseif ($capability === 'write') Authorization::requireWrite();
 }
 /** Refuse a new task when the account already has its fill queued or running. */
 function queue_admit(int $userId, array $config): void {
@@ -1478,6 +1491,11 @@ if ($path === '/api/duplicates/scan' && $method === 'DELETE') api_try(function()
 * later) keeps it going in the background for accounts that may write. See
 * ThumbnailScan, and tools/thumbnails.php for the command line.
 *
+* `rebuild` (administrators) begins a scan that makes every image's thumbnail
+* again, current or not, and `videos` with it drops every video frame too;
+* carrying it on is an ordinary POST. The Storage page runs one to the end as
+* a task (RebuildThumbnailsJob), whose Cancel stops it.
+*
 * It needs no task of its own: a slice is bounded, its place is kept on disk,
 * and its lock -- shared with the command line -- turns a second caller away
 * as `busy` rather than letting two slices overlap. The Tasks page's "Make
@@ -1495,12 +1513,20 @@ if ($path === '/api/thumbnails/scan') {
     });
 
     if ($method === 'POST') api_try(function()use($thumbnailScan) {
+        $body = Http::body();
+        // Beginning a rebuild decodes every photo in the store again, which
+        // carrying a scan on or restarting one never does for a photo that
+        // has a thumbnail: an administrator's call. Carrying a rebuild on once
+        // it is under way is not, so the app's ordinary slices help it along.
+        $rebuild = !empty($body['rebuild']);
+        if ($rebuild) Authorization::requireAdmin();
+        // Without GD a rebuild would "finish" at once, every photo skipped.
+        if ($rebuild && !extension_loaded('gd')) throw new RuntimeException(ThumbnailService::NO_GD, 503);
         // A slice reads and writes for seconds; nothing in it touches the
         // session, so the account's other requests are not held behind it.
         release_session_lock();
-        $body = Http::body();
         @set_time_limit(ThumbnailScan::SLICE_SECONDS + 60);
-        return $thumbnailScan()->run(ThumbnailScan::SLICE_SECONDS, !empty($body['restart']));
+        return $thumbnailScan()->run(ThumbnailScan::SLICE_SECONDS, !empty($body['restart']), $rebuild, !empty($body['videos']));
     });
 }
 /**
@@ -1540,7 +1566,7 @@ if ($path === '/api/jobs' && $method === 'POST') api_try(function()use($config, 
     if ($type === null || !$type->clientCreatable()) throw new RuntimeException('Unknown operation', 400);
     $params = $b['params'] ?? [];
     if (!is_array($params) || ($params !== [] && array_is_list($params))) Http::error(422, 'VALIDATION_FAILED', 'params must be an object');
-    if ($type->capability($params) === 'write') Authorization::requireWrite();
+    require_capability($type->capability($params));
     queue_admit((int)$user['id'], $config);
     // One at a time means one waiting too: a second duplicate scan queued
     // behind the first would only start the same scan over when it ends.
@@ -1548,7 +1574,7 @@ if ($path === '/api/jobs' && $method === 'POST') api_try(function()use($config, 
         throw new RuntimeException('One of these is already queued or running; wait for it to finish', 409);
     }
     $prepared = $type->prepare($params, job_env(), $user);
-    if ($type->capability($prepared['payload']) === 'write') Authorization::requireWrite();
+    require_capability($type->capability($prepared['payload']));
     if ($type->writesStore($prepared['payload'])) $fs->writable();
     Http::json(['success' => true, 'job' => queue_job($type, $prepared)], 201);
 });
@@ -1610,7 +1636,7 @@ if (preg_match('#^/api/jobs/([a-f0-9]{32})(?:/(cancel|retry|download))?$#', $pat
         if ($type === null) throw new RuntimeException('This kind of task is not supported by this version of CloudHub', 409);
         // Asked again: the account may have been demoted, or the server made
         // read-only, since the task was first queued.
-        if ($type->capability($job['payload']) === 'write') Authorization::requireWrite();
+        require_capability($type->capability($job['payload']));
         if ($type->writesStore($job['payload'])) $fs->writable();
         queue_admit($user, $config);
         if (!$jobs->retry($job['id'], $user)) throw new RuntimeException('Only a failed or cancelled task can be retried', 409);
