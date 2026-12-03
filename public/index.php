@@ -372,14 +372,19 @@ function api_try(callable $fn): never {
             419 => 'CSRF_FAILED',
             422 => 'VALIDATION_FAILED',
             429 => 'RATE_LIMITED',
+            503 => 'NOT_AVAILABLE',
             507 => 'INSUFFICIENT_STORAGE'];
         /*
          * 5xx messages are hidden because they can carry internal detail, but a
          * status that appears in this map was chosen deliberately and its
          * message is written for the user. 507 ("you are over quota") is
          * useless as "an internal server error occurred" -- the caller cannot
-         * act on what they are not told.
+         * act on what they are not told. So is 503, which this code raises
+         * only to say what the server is missing (PHP's GD or zip extension,
+         * a database update) and how to add it. A database error carries no
+         * such message, whatever its code turns into here.
          */
+        if ($e instanceof PDOException && $status === 503) $status = 500;
         $known = isset($codes[$status]);
         $msg = ($status >= 500 && !$known)?'An internal server error occurred':$e->getMessage();
         if ($status >= 500)error_log('['.Http::requestId().'] '.$e->getMessage());
@@ -1447,6 +1452,8 @@ if ($path === '/api/thumbnails/scan') {
         // it is under way is not, so the app's ordinary slices help it along.
         $rebuild = !empty($body['rebuild']);
         if ($rebuild) Authorization::requireAdmin();
+        // Without GD a rebuild would "finish" at once, every photo skipped.
+        if ($rebuild && !extension_loaded('gd')) throw new RuntimeException(ThumbnailService::NO_GD, 503);
         // A slice reads and writes for seconds; nothing in it touches the
         // session, so the account's other requests are not held behind it.
         release_session_lock();

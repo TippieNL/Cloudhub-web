@@ -2,6 +2,7 @@
 declare(strict_types=1);
 namespace CloudHub\Services\Jobs;
 
+use CloudHub\Services\ThumbnailService;
 use RuntimeException;
 
 /**
@@ -38,6 +39,8 @@ final class RebuildThumbnailsJob extends BaseJobType
 
     public function prepare(array $params, JobEnvironment $env, array $user): array
     {
+        // Refused here rather than queued to fail: the page is told why at once.
+        if (!extension_loaded('gd')) throw new RuntimeException(ThumbnailService::NO_GD, 503);
         $videos = $params['videos'] ?? false;
         if (!is_bool($videos)) throw new RuntimeException('videos must be true or false', 422);
         return [
@@ -49,7 +52,8 @@ final class RebuildThumbnailsJob extends BaseJobType
 
     public function run(JobContext $ctx): array
     {
-        if (!extension_loaded('gd')) throw new RuntimeException('Thumbnails need the PHP GD extension', 503);
+        // Asked again: PHP may have been reconfigured since it was queued.
+        if (!extension_loaded('gd')) throw new RuntimeException(ThumbnailService::NO_GD, 503);
         $scan = $ctx->env()->thumbnailScan();
         $videos = (bool)($ctx->payload()['videos'] ?? false);
         $slice = (float)\CloudHub\Services\ThumbnailScan::SLICE_SECONDS;

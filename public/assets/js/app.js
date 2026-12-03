@@ -2628,10 +2628,23 @@ async function loadThumbnailStatus() {
     try {
         p = await (await api('/api/thumbnails/scan')).json();
     } catch (e) {
+        $('#thumbnail-status').classList.add('error');
         $('#thumbnail-status').textContent = e.message;
         return;
     }
-    $('#thumbnail-status').textContent = thumbnailStatus(p);
+    // Without GD in the PHP serving this site nothing can make an image
+    // thumbnail: say so here rather than queue a task that can only fail.
+    const noGd = p.gd === false;
+    const button = $('#rebuild-thumbnails');
+    button.disabled = noGd;
+    button.title = noGd ? 'This server cannot make image thumbnails: its PHP has no GD extension' : '';
+    // Without GD the usual line ("made as photos are first shown") is untrue.
+    const status = $('#thumbnail-status');
+    status.classList.toggle('error', noGd);
+    status.textContent = noGd
+        ? 'This server\'s PHP does not have the GD extension loaded, so it cannot make image thumbnails. '
+            + 'Enable GD in PHP\'s configuration (php.ini) and restart PHP.'
+        : thumbnailStatus(p);
     if (p.started && !p.done) thumbnailTimer = setTimeout(loadThumbnailStatus, 3000);
 }
 

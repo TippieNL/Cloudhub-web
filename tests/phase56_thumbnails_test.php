@@ -227,6 +227,30 @@ try { $thumbs->ensure($svg); } catch (RuntimeException $e) { $code = $e->getCode
 $checks['a type no thumbnail is made of is refused, and not remembered'] =
     $code === 400 && !file_exists($tree.'/Photos/logo.svg.webp.failed');
 
+// A PHP without GD, as a site's PHP can be while the command line's has it:
+// both tasks are refused when asked for, saying what to do, rather than queued
+// to fail, and the scan's report tells the Storage page. `php -n` loads no
+// extension that is not built in.
+$probe = $base.'/without-gd.php';
+file_put_contents($probe, '<?php
+spl_autoload_register(function (string $c): void {
+    $f = '.var_export($repo.'/src/', true).'.str_replace("\\\\", "/", substr($c, 9)).".php";
+    if (is_file($f)) require $f;
+});
+if (extension_loaded("gd")) exit("GD BUILT IN");
+$env = (new ReflectionClass(CloudHub\\Services\\Jobs\\JobEnvironment::class))->newInstanceWithoutConstructor();
+foreach ([new CloudHub\\Services\\Jobs\\RebuildThumbnailsJob(), new CloudHub\\Services\\Jobs\\ThumbnailsJob()] as $job) {
+    try { $job->prepare(["path" => "/"], $env, ["id" => 1, "role" => "admin"]); echo "queued\\n"; }
+    catch (RuntimeException $e) { echo $e->getCode(), $e->getMessage() === CloudHub\\Services\\ThumbnailService::NO_GD ? " NO_GD" : " ".$e->getMessage(), "\\n"; }
+}
+$fs = new CloudHub\\Services\\FileService(["root_dir" => '.var_export($store, true).', "read_only" => true]);
+$scan = new CloudHub\\Services\\ThumbnailScan($fs, new CloudHub\\Services\\ThumbnailService($fs, '.var_export($base.'/thumbnails', true).'), '.var_export($base.'/cache-without-gd', true).');
+echo "gd ", var_export($scan->progress()["gd"], true), "\\n";
+');
+exec(escapeshellarg(PHP_BINARY).' -n '.escapeshellarg($probe).' 2>&1', $withoutGd);
+$checks['without GD, neither thumbnail task is queued, and both say what to do'] =
+    $withoutGd === ['503 NO_GD', '503 NO_GD', 'gd false'] || $withoutGd === ['GD BUILT IN'];
+
 /* --- names ---------------------------------------------------------------------- */
 
 $twin = $image('/Photos/2026/beach.jpg', 640, 480);
@@ -393,6 +417,8 @@ $again = $scan->run(5.0);
 $checks['a finished scan stands, and asking again does nothing'] =
     $again['done'] && $again['startedAt'] === $p['startedAt'] && $again['processed'] === $p['processed'];
 $restarted = $scan->run(30.0, true);
+$checks['with GD, the report tells the Storage page thumbnails can be made'] =
+    $restarted['gd'] === true && $scan->progress()['gd'] === true;
 $checks['a scan begun again makes nothing that is already there'] =
     $restarted['done'] && $restarted['generated'] === 0 && $restarted['valid'] >= 250;
 
@@ -724,6 +750,19 @@ $scanRoute = substr($index, (int)strpos($index, "if (\$path === '/api/thumbnails
 $checks['beginning a rebuild is an administrator\'s, carrying one on is not'] =
     str_contains($scanRoute, '$rebuild = !empty($body[\'rebuild\']);') && str_contains($scanRoute, 'if ($rebuild) Authorization::requireAdmin();')
     && strpos($scanRoute, 'Authorization::requireAdmin();') < strpos($scanRoute, '$thumbnailScan()->run(');
+// Without GD a rebuild over the API would "finish" at once, every photo skipped.
+$checks['and is refused without GD, before anything begins'] =
+    str_contains($scanRoute, "if (\$rebuild && !extension_loaded('gd')) throw new RuntimeException(ThumbnailService::NO_GD, 503);")
+    && strpos($scanRoute, 'NO_GD') < strpos($scanRoute, '$thumbnailScan()->run(');
+// 5xx messages are masked, but these say what the server lacks and how to add
+// it; a database error's code is never taken for one.
+$checks['the refusal reaches the page, not "an internal server error"'] =
+    str_contains($index, "503 => 'NOT_AVAILABLE',")
+    && str_contains($index, 'if ($e instanceof PDOException && $status === 503) $status = 500;')
+    && strpos($index, 'if ($e instanceof PDOException && $status === 503)') < strpos($index, '$known = isset($codes[$status]);');
+$checks['the Storage page says GD is missing, and the button cannot queue a rebuild'] =
+    str_contains($app, 'const noGd = p.gd === false;') && str_contains($app, 'button.disabled = noGd;')
+    && str_contains($app, "status.classList.toggle('error', noGd);");
 $checks['the Storage page rebuilds them as an administrator\'s task'] =
     str_contains($app, "queueTask('thumbnails-rebuild', { videos: answer.option }")
     && str_contains($jobs('JobTypes'), 'new RebuildThumbnailsJob(),')
