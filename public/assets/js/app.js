@@ -2222,6 +2222,8 @@ function renderSecurity() {
     } else {
         summary = 'Off. Turn it on to be asked, after your password, for a code sent to your email.';
     }
+    // Administrators only: the server names the setting that keeps email off.
+    if (o.mailProblem) summary += ` Server setting: ${o.mailProblem}`;
     $('#tf-summary').textContent = summary;
     $('#tf-enable').hidden = !!o.enabled || !o.available;
     $('#tf-change').hidden = !o.enabled;
@@ -2608,7 +2610,10 @@ function thumbnailStatus(p) {
     if (!p.started) return 'No thumbnail scan has run yet. Thumbnails are made as photos are first shown.';
     const what = p.rebuild ? (p.videos ? 'Rebuilding every thumbnail and dropping video frames' : 'Rebuilding every thumbnail') : 'Checking thumbnails';
     if (!p.done) {
+        const m = p.media || {};
+        const catalogued = Math.min(p.found, (m.added || 0) + (m.updated || 0) + (m.current || 0) + (m.skipped || 0) + (m.removed || 0));
         const step = p.phase === 'walk' ? `listing the store, ${n(p.found, 'file')} found so far`
+            : p.phase === 'catalogue' ? `cataloguing photos and videos, ${catalogued} of ${p.found}`
             : p.phase === 'make' ? `${p.processed} of ${p.found} done`
             : 'removing what no longer belongs';
         return `${what}: ${step}…`;

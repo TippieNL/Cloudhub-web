@@ -110,8 +110,14 @@ final class ThumbnailService
 
     /**
      * @param string $base the thumbnail directory, `storage/.thumbnails`
+     * @param ?\Closure $kept called with a file's absolute path each time a
+     *        thumbnail is kept for it -- made, contributed, carried over from
+     *        the first layout or copied -- and when forget() drops one, so the
+     *        media catalogue can say where it is, or that there is none
+     *        (MediaLibrary::thumbnailKept() reads which). A failure in it is
+     *        logged and never fails the thumbnail.
      */
-    public function __construct(private FileService $fs, string $base)
+    public function __construct(private FileService $fs, string $base, private ?\Closure $kept = null)
     {
         $this->base = rtrim(str_replace('\\', '/', $base), '/');
         $this->tree = $this->base.'/files';
@@ -357,7 +363,7 @@ final class ThumbnailService
 
         // One maker per thumbnail: a gallery, a second device and the scan can
         // all ask for the same new photo at once, and only one need decode it.
-        return $this->locked($thumb, function () use ($file, $thumb, $verify, $remake): array {
+        $made = $this->locked($thumb, function () use ($file, $thumb, $verify, $remake): array {
             $existing = $remake ? null : $this->current($file, $verify);
             if ($existing !== null) return ['status' => self::VALID, 'path' => $existing];
 
@@ -373,6 +379,8 @@ final class ThumbnailService
             @unlink($thumb.self::FAILED);
             return ['status' => self::GENERATED, 'path' => $thumb];
         });
+        if ($made['status'] === self::GENERATED) $this->announce($file);
+        return $made;
     }
 
     /**
@@ -497,7 +505,9 @@ final class ThumbnailService
         $length = self::riffLength($webp);
         if ($thumb === null || $mtime === false || $length === null || $length > strlen($webp)) return false;
         $webp = substr($webp, 0, $length);
-        return $this->locked($thumb, fn(): bool => $this->put($thumb, $webp, $mtime) === null);
+        $kept = $this->locked($thumb, fn(): bool => $this->put($thumb, $webp, $mtime) === null);
+        if ($kept) $this->announce($file);
+        return $kept;
     }
 
     /**
@@ -511,7 +521,7 @@ final class ThumbnailService
         if ($mtime === false || $thumb === null) return false;
         $old = $this->legacyPathFor($file, $mtime);
         if (!is_file($old) || !self::looksLikeWebp($old)) return false;
-        return $this->locked($thumb, function () use ($file, $old, $thumb, $mtime): bool {
+        $kept = $this->locked($thumb, function () use ($file, $old, $thumb, $mtime): bool {
             if ($this->current($file, true) !== null) return true;
             if (!$this->prepareDir(dirname($thumb))) return false;
             if (!@rename($old, $thumb) && !(@copy($old, $thumb) && @unlink($old))) return false;
@@ -519,6 +529,8 @@ final class ThumbnailService
             clearstatcache(true, $thumb);
             return true;
         });
+        if ($kept) $this->announce($file);
+        return $kept;
     }
 
     /* ---- keeping them in step -------------------------------------------- */
@@ -574,10 +586,11 @@ final class ThumbnailService
             $mtime = @filemtime($copy);
             $dest = $this->pathForFile($copy);
             if ($thumb === null || $mtime === false || $dest === null) continue;
-            $this->locked($dest, function () use ($thumb, $dest, $mtime): bool {
+            $kept = $this->locked($dest, function () use ($thumb, $dest, $mtime): bool {
                 $bytes = @file_get_contents($thumb);
                 return is_string($bytes) && $this->put($dest, $bytes, $mtime) === null;
             });
+            if ($kept) $this->announce($copy);
         }
     }
 
@@ -597,6 +610,8 @@ final class ThumbnailService
         $dropped = $thumb !== null && $this->locked($thumb, fn(): bool => $this->drop($thumb));
         $mtime = @filemtime($file);
         if (self::isVideo($file) && $mtime !== false && @unlink($this->legacyPathFor($file, $mtime))) $dropped = true;
+        // The catalogue's row stops naming a thumbnail that is no longer there.
+        if ($dropped) $this->announce($file);
         return $dropped;
     }
 
@@ -687,6 +702,17 @@ final class ThumbnailService
     }
 
     /* ---- plumbing ---------------------------------------------------------- */
+
+    /** Tell whoever asked (see the constructor) that what is kept for $file has changed. */
+    private function announce(string $file): void
+    {
+        if ($this->kept === null) return;
+        try {
+            ($this->kept)($file);
+        } catch (\Throwable $e) {
+            error_log('[thumbnails] '.$this->describe($file).': '.$e->getMessage());
+        }
+    }
 
     /**
      * Write through a temporary file stamped with the original's time, then

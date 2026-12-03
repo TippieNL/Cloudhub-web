@@ -129,6 +129,17 @@ application internals plus common secret, backup, SQL, log and INI artefacts.
 For an internet-facing NAS, keep `storage/files` outside the web document root
 where practical and terminate traffic with HTTPS.
 
+The media catalogue (`src/Services/Media/`) reads the headers of every uploaded
+photo and video, so its readers are written for hostile files: every read is
+checked against the file's real size and counted against a 1 MB budget, every
+declared box, element or chunk size is checked against its parent before it is
+believed, walks are capped in the number of boxes they visit, and a file that
+does not add up is reported with no size or length rather than parsed
+hopefully. No decoder or external program runs, and SVG is matched as text and
+never parsed as XML, so no entity in it is expanded or fetched. Its rows are
+read through `GET /api/media`, which needs a signed-in account like a folder
+listing does.
+
 ## Application cache (phpFastCache)
 
 phpFastCache reads its entries back with `unserialize()`, which instantiates
@@ -169,7 +180,10 @@ text-message codes** below.
   that never signed in. Only `Auth::finishSecondFactor()`, called after the code
   or a recovery code is checked, sets it — and it can only upgrade a session
   that proved the password in the last 15 minutes, re-reads the account (one
-  disabled meanwhile is not signed in), and regenerates the ID again.
+  disabled meanwhile is not signed in), and regenerates the ID again. The old
+  ID is left holding an empty session rather than deleted: a request queued on
+  its lock already has the file open, and deleting it would let that request
+  read the copy from before — code and all — and sign in a second time.
 - **There is no other way in.** CloudHub has no remember-me token, password
   reset by email, API key or Basic authentication; WebDAV uses the session;
   share links never sign anyone in. Sessions are long-lived instead, so when an
@@ -196,22 +210,34 @@ text-message codes** below.
 
 ### Codes
 
-- Six digits from `random_int()`. Stored as `HMAC-SHA256(TWO_FACTOR_SECRET,
-  challenge id | code)`: a copy of the database alone is not enough to recover a
-  live code. Without `TWO_FACTOR_SECRET` the key is derived from
-  `RATE_LIMIT_SECRET`, or failing that from `APP_URL` — still outside the
-  database, but set a real one.
-- One challenge per account and purpose (sign-in; proving the current address;
-  proving a new address). Asking for a new code replaces the old one, and a
-  later sign-in replaces an earlier one's code. The session holds the
-  challenge's random id, so one session's code is no use to another.
+- Six digits from `random_int()`, kept in the PHP session that asked for them
+  as `SHA-256(random salt | code)`, with the address the code went to. Never in
+  the database: a copy of it holds nothing that brute-forces into a live code.
+  (Earlier versions kept an HMAC of each code in `two_factor_challenges`, keyed
+  by `TWO_FACTOR_SECRET`. `.env.example` left that empty, and the key then came
+  from `RATE_LIMIT_SECRET` — whose example value is public — or from
+  `APP_URL`; an installation that kept either default had a key anyone could
+  know, and a copy of the database plus the password gave a live code in
+  seconds.) No server key is needed now: whatever can read the session store
+  can already take over every signed-in session in it.
+- One code per flow per session: a sign-in, or a change under way. Asking for a
+  new one replaces it; giving up the flow, signing in again or signing out
+  takes it away. One session's code is no use to another, and a sign-in on
+  another device does not disturb it. A code also stops working if the account
+  stops using the address it was sent to.
 - Valid for `TWO_FACTOR_CODE_TTL_SECONDS` (300 by default).
-- `TWO_FACTOR_MAX_ATTEMPTS` (5) wrong guesses spend it. The attempt is a
-  compare-and-set taken *before* the code is compared, so parallel guesses can
-  never compare more codes than the limit.
-- Used once: using it deletes the row in one compare-and-set, so of several
-  requests racing with the right code exactly one succeeds (tested with five
-  concurrent requests over HTTP).
+- `TWO_FACTOR_MAX_ATTEMPTS` (5) wrong guesses spend it; each guess is counted
+  in the session *before* the code is compared.
+- Used once: it is removed from the session when it matches, and the session's
+  requests are serialized by its lock, so of several requests racing with the
+  right code exactly one succeeds (tested with five concurrent requests over
+  HTTP). Recovery codes are spent by a compare-and-set in the database.
+- These two per-code guarantees rest on the session lock. PHP's default files
+  handler locks; phpredis does only with `redis.session.locking_enabled=1`.
+  Without a lock, racing requests on one session can compare a few more
+  guesses than five, or sign the same client in twice with one code — but the
+  hourly limits below are counted in the database, and they still cap guesses
+  per account and per client address.
 - Each email says what the code is for ("to finish signing in", "to turn off
   two-step verification"), so a code nobody asked for stands out. The code is
   in the body only, never the subject, which phones show on a locked screen.
@@ -227,7 +253,7 @@ extend the wait.
 |---|---|
 | code emails per account, per address (each) | 5 per hour |
 | code emails per client address | 20 per hour |
-| a new code for the same challenge | 60 s after the last (a compare-and-set: five requests at once send one email) |
+| a new code in the same session | 60 s after the last (five requests at once send one email) |
 | wrong codes or recovery codes per account | 10 per hour |
 | wrong codes or recovery codes per client address | 30 per hour |
 | wrong guesses per code | 5 |
@@ -235,8 +261,10 @@ extend the wait.
 
 An email the server refused gives its slots back (nothing was sent); an outage
 keeps them, since a timeout can follow a message that was in fact accepted.
-With these defaults an attacker who already has the password can test at most
-ten codes an hour — and each code they cause goes to the owner's mailbox.
+The limits are the account's and the client address's, not the session's, so
+opening new sessions buys nothing: with these defaults an attacker who already
+has the password can test at most ten codes an hour — and each code they cause
+goes to the owner's mailbox.
 
 ### Changing it, and recovery
 
@@ -270,17 +298,20 @@ at most a masked address, `k•••@example.com`.
 
 The address itself is stored in `users.two_factor_email` — CloudHub needs it to
 send codes — and is never returned in full by any API, written to a log or put
-in the audit trail. Treat database backups as personal data. Challenge rows
-hold no address; they are deleted when used and pruned after a day.
+in the audit trail. Treat database backups as personal data. The session
+holding a code keeps the address it went to until the code is used, replaced
+or given up, or the session ends.
 
 Codes, recovery codes, addresses and SMTP credentials never reach
 `logs/php-error.log`: a failed email is logged by step and SMTP status only
 (`smtp: RCPT TO refused (550 5.1.x)`) — a server's own reply text often quotes
 the address, so it is dropped — and a bad setting by its name, never its
-value. There is no development outbox that writes codes to a file; to try the
-feature locally, point it at a local catcher such as Mailpit. The audit trail
-records `auth.login` (`second_factor`, then `success` with the method),
-`auth.two_factor` failures, `two_factor.email`, `two_factor.enable`,
+value. Administrators — and nobody else, not even a session waiting for its
+code — see the same in the Security panel: the setting's name, or the mail
+server's step and status. There is no development outbox that writes codes to a
+file; to try the feature locally, point it at a local catcher such as Mailpit.
+The audit trail records `auth.login` (`second_factor`, then `success` with the
+method), `auth.two_factor` failures, `two_factor.email`, `two_factor.enable`,
 `.email_change`, `.disable`, `.recovery_codes`, `.reauth` and `.admin_reset`.
 
 ### The mail server
@@ -342,7 +373,11 @@ ALTER TABLE users DROP COLUMN two_factor_phone;   -- cannot be undone
 
 - Run `php database/migrate.php`.
 - Serve over HTTPS with `REQUIRE_HTTPS=true`; set `APP_URL` to the https address.
-- Set `TWO_FACTOR_SECRET` (and `RATE_LIMIT_SECRET`) to long random values.
+- Set `RATE_LIMIT_SECRET` to a long random value. (`TWO_FACTOR_SECRET` is no
+  longer read.)
+- Keep PHP's session store readable by the web server only — it holds pending
+  codes as well as every signed-in session — and use a handler that locks (see
+  **Codes**). Drop `two_factor_challenges` if an earlier version created it.
 - Configure `SMTP_*` and `MAIL_FROM_ADDRESS`; send a test by turning two-step
   verification on for your own account. Set up SPF/DKIM for the sender's
   domain, or codes land in spam.

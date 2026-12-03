@@ -202,7 +202,7 @@ $checks['the folder listing still touches no database'] = (function () use ($ind
 $checks['only a file can be starred'] = str_contains($index, "throw new RuntimeException('Only files can be favorites', 400);");
 $checks['a permanent delete drops the stars'] = str_contains($index, "shares_forget(\$rel);\n        favorites()->forget(\$rel);");
 $checks['a delete to the trash keeps them with the entry'] =
-    str_contains($index, "favorites()->rowsUnder(\$trashed));")
+    str_contains($index, "favorites()->rowsUnder(\$trashed), media()->rowsUnder(\$trashed));")
     && str_contains($index, "favorites()->forget(\$meta['originalPath']);");
 $checks['a restore gives them back'] =
     str_contains($index, "favorites()->reinstate(\$restored['favorites'], \$restored['originalPath'], \$restored['path']);");

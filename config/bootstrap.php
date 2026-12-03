@@ -30,16 +30,29 @@ spl_autoload_register(function(string $class): void {
     require $file;
 });
 
+/**
+ * Read .env into the environment. A variable the environment already has
+ * wins, and so does the first of two lines for the same setting -- easy to
+ * get by pasting a section in below the one it was meant to replace, which
+ * then quietly keeps the old, often empty, value. The settings written more
+ * than once are noted (env_repeated()), so a screen that says something is
+ * off can say that too.
+ */
 function load_env(string $file): void {
     if (!is_file($file)) return;
+    $seen = [];
     foreach (file($file, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) ?: [] as $line) {
         $line = trim($line);
         if ($line === '' || str_starts_with($line, '#') || !str_contains($line, '=')) continue;
         [$k,$v] = array_map('trim', explode('=', $line, 2));
+        if (isset($seen[$k])) { $GLOBALS['cloudhub_env_repeated'][$k] = true; continue; }
+        $seen[$k] = true;
         $v = trim($v, "\"'");
         if (getenv($k) === false) { putenv("$k=$v"); $_ENV[$k] = $v; }
     }
 }
+/** @return list<string> the settings .env writes more than once; only the first of each counts */
+function env_repeated(): array { return array_keys($GLOBALS['cloudhub_env_repeated'] ?? []); }
 load_env(dirname(__DIR__) . '/.env');
 
 function env(string $key, mixed $default=null): mixed { $v=getenv($key); return $v===false ? $default : $v; }

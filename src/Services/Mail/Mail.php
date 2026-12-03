@@ -79,6 +79,52 @@ final class Mail
         return null;
     }
 
+    /** The .env settings that decide whether, and how, email goes out. */
+    public const SETTINGS = ['SMTP_HOST', 'SMTP_PORT', 'SMTP_ENCRYPTION', 'SMTP_USERNAME', 'SMTP_PASSWORD',
+        'SMTP_TIMEOUT_SECONDS', 'SMTP_CA_FILE', 'MAIL_FROM_ADDRESS', 'MAIL_FROM_NAME'];
+
+    /**
+     * Why no email can be sent, in a sentence an administrator can act on --
+     * the setting at fault, never its value -- or null when email can be sent.
+     *
+     * It says what fromConfig() decided, and one thing fromConfig() cannot
+     * see: a setting written twice in .env, where only the first line counts.
+     * Pasting a new section in below the old one leaves the old, empty
+     * SMTP_HOST in charge, and email off for no reason any setting shows.
+     *
+     * @param list<string> $repeated the settings .env writes more than once (env_repeated())
+     */
+    public static function diagnose(array $config, array $repeated = []): ?string
+    {
+        $twice = array_values(array_intersect(self::SETTINGS, $repeated));
+        if (!self::configured($config)) {
+            return in_array('SMTP_HOST', $twice, true)
+                ? 'SMTP_HOST is in .env more than once, and the first one is empty. Only the first line of a setting counts, '
+                    .'so email is off: delete the old lines and keep one of each.'
+                : 'SMTP_HOST is not set in .env, so email is off.';
+        }
+        $problem = self::problem($config);
+        if ($problem === null) return null;
+        $hint = str_starts_with($problem, 'SMTP_CA_FILE') ? ' Check that the file is there, at exactly that path.' : '';
+        $note = $twice === [] ? '' : ' '.implode(' and ', $twice).(count($twice) === 1 ? ' is' : ' are')
+            .' in .env more than once, and only the first line counts.';
+        return ucfirst($problem).'.'.$hint.$note;
+    }
+
+    /**
+     * A failed send, for an administrator: the step and the server's status,
+     * never an address or the server's own words (which can quote one).
+     */
+    public static function explain(MailException $e): string
+    {
+        $what = (string)preg_replace('/^smtp: /', '', $e->getMessage());
+        // 534 is Gmail asking for an app password; 535, credentials refused.
+        if (preg_match('/^AUTH refused \(53[45]\)/', $what) === 1) {
+            return $what.': SMTP_USERNAME and SMTP_PASSWORD were not accepted (Gmail needs an app password there)';
+        }
+        return $what;
+    }
+
     private static function configured(array $config): bool
     {
         return trim((string)($config['smtp_host'] ?? '')) !== '';

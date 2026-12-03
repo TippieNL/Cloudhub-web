@@ -178,12 +178,15 @@ shared storage — keeps its thumbnails.
 ### Photos already in the store: the scan
 
 Photos uploaded before this version, or copied straight onto the disk, are
-found by a background scan that works in three phases:
+found by a background scan that works in four phases:
 
 1. **walk** — lists every file in the store into a work list on disk;
-2. **make** — goes through the list, making each thumbnail that is missing,
+2. **catalogue** — brings each listed file's row in the media catalogue up to
+   date and drops rows whose file has gone (see **Media catalogue**); skipped
+   where the catalogue has not been migrated;
+3. **make** — goes through the list, making each thumbnail that is missing,
    stale or damaged and counting the ones already current;
-3. **sweep** — removes thumbnails and markers whose photo has gone, and the
+4. **sweep** — removes thumbnails and markers whose photo has gone, and the
    300 px thumbnails of the old flat cache in `storage/.thumbnails/images`
    (the video frames clients contributed to it are moved into the mirror).
 
@@ -235,10 +238,11 @@ Three ways to run it:
 The report has `started`, `done`, `busy`, `phase`, `rebuild`, `videos`,
 `found`, `processed`, `generated`, `valid` (already current), `adopted` (video
 frames brought across), `failed`, `skipped` (videos with no frame yet, images
-this server's GD cannot read), `removed`, `startedAt`, `finishedAt`,
-`format` and `gd` (false: this PHP has no GD; see "Without GD"). In a rebuild,
-`generated` is every thumbnail remade, `valid` the video frames kept, and a
-video frame dropped is counted in `skipped` and in `removed`.
+this server's GD cannot read), `removed`, `media` (the catalogue pass:
+`added`, `updated`, `current`, `removed`, `skipped`), `startedAt`,
+`finishedAt`, `format` and `gd` (false: this PHP has no GD; see "Without GD").
+In a rebuild, `generated` is every thumbnail remade, `valid` the video frames
+kept, and a video frame dropped is counted in `skipped` and in `removed`.
 
 ### Formats
 
@@ -323,7 +327,7 @@ that a newer decoder would read. A **rebuild** makes every one of them again:
 - **The API**: `POST /api/thumbnails/scan` with `{"rebuild": true}`, as an
   administrator, then ordinary POSTs to carry it on.
 
-It is the scan, in rebuild mode: the same walk, make and sweep, in the same
+It is the scan, in rebuild mode: the same walk, catalogue, make and sweep, in the same
 slices, keeping its place the same way. In make it decodes every image again,
 current or not, and every photo marked unreadable; the sweep then removes what
 no longer belongs, as it always does. What makes it safe to run on a live
@@ -416,6 +420,15 @@ checkout, creates its own accounts and a folder of its own in the store, runs
 background tasks with `tools/worker.php --once`, and removes what it made when
 it is done. It runs the thumbnail scan over the whole store, which makes
 thumbnails and never changes a photo.
+
+So does the media catalogue (see **Media catalogue**), the same way:
+
+```bash
+php tests/http/media_run.php
+```
+
+The probe's fixtures in `tests/fixtures/media` are real files made by ffmpeg;
+see the README there.
 
 ## Required PHP extensions
 
@@ -545,6 +558,80 @@ walk before answering with what it has found. The answer then says
 the web app and the Android app do that, showing results as they grow. Without
 the application cache there is nothing to carry on from, so the walk gets the
 full 20 seconds.
+
+## Media catalogue
+
+Every photo and video in the store has a row in the `media` table describing
+it. The files themselves stay exactly where and as they are — nothing is
+renamed, moved or copied to build it — because folders, WebDAV, share links,
+favorites and thumbnails all find a file by its path. The catalogue follows the
+files.
+
+| Column | What it holds |
+|---|---|
+| `id` | the row's id; it stays the same through renames and moves |
+| `filename` | the file's name now |
+| `original_filename` | the name it was uploaded with — "beach.jpg" when the store saved it as "beach (1).jpg", and still "IMG_0001.jpg" after it is renamed |
+| `mime_type` | what the bytes are (a PNG named `.jpg` is `image/png`), else by extension |
+| `media_type` | `image` or `video`, by extension, as the web app decides |
+| `file_size` | bytes |
+| `file_path` | where it is in the store, `/Photos/2026/beach.jpg` |
+| `thumbnail_path` | where its thumbnail is kept, relative to the project (`storage/.thumbnails/files/Photos/2026/beach.jpg.webp`); `NULL` until one is, and again from when one is dropped (a rebuild with `videos` drops every video frame) until it is made again |
+| `width`, `height` | as shown: a phone photo stored on its side (EXIF orientation), a HEIC with a rotation, a portrait phone video with a rotation matrix all report the upright size |
+| `duration_ms` | a video's length in milliseconds |
+| `uploaded_at` | when it was uploaded, UTC |
+
+`path_hash` (one row per path, compared byte for byte) and `file_mtime` (so a
+file changed in place is described again) are bookkeeping.
+
+**What it can measure.** Everything is read from the files' own headers, in
+PHP, with no ffmpeg or other program — KSWEB has none. JPEG, PNG, GIF, WebP,
+BMP and TIFF through `getimagesize()`; HEIC, HEIF and AVIF, MP4, M4V, MOV,
+3GP, fragmented MP4 (OBS, browser recordings), WebM, MKV and AVI by small
+readers in `src/Services/Media/`; SVG from its root element. A probe reads a
+few kilobytes and never more than 1 MB, whatever a file claims about itself.
+MPEG-PS (`.mpg`), MPEG-TS (`.ts`, `.mts`, `.m2ts`) and Ogg are catalogued
+without a size or length, as is anything damaged: `NULL`, not a guess. A WebM
+recorded live by a browser often states no length at all; it has none here
+either.
+
+**Keeping it in step.** Every route that writes, moves or removes a file tells
+the catalogue, beside the ledger, share links and favorites: uploads (both
+kinds), WebDAV `PUT`, `MOVE` and `DELETE`, rename, move, copy, delete, the
+trash (which keeps the rows with the entry, so a restored photo comes back with
+its original name and upload date) and background copies and extractions. A
+thumbnail is recorded on its row the moment it is kept. A failure is logged
+and never fails the operation it was describing.
+
+**Files already uploaded.** `php database/migrate.php` creates the table and
+then catalogues every photo and video already in the store. Each gets the name
+it was uploaded under and its upload date from the upload ledger
+(`file_metadata`), which has both for everything uploaded through CloudHub
+since quotas began; a file the ledger never saw — copied straight onto the
+disk, say — gets its own name and its modification time. Run again, it only
+checks. On a very large store, `php database/migrate.php --skip-media` leaves
+it to the background scan instead.
+
+After that, files that arrive behind CloudHub's back are caught by the
+background thumbnail scan's **catalogue** phase (the Android app drives it;
+see **Thumbnails**), which also drops rows whose file has gone; the scan state
+from before this version is begun again, so the first slice after upgrading
+covers the whole store. Or all at once:
+
+```bash
+php tools/media.php            # describe every photo and video now
+php tools/media.php --status   # how many are catalogued
+```
+
+**Reading it.** `GET /api/media` returns a page, newest upload first:
+`?type=image|video`, `?folder=/Photos` (everything beneath it),
+`?limit=` (1–500, default 100) and `?offset=`; the answer has `media`,
+`total`, `limit` and `offset`. `?path=/Photos/beach.jpg` or `?id=12` return
+one row. Each row is `id`, `filename`, `originalFilename`, `mimeType`,
+`mediaType`, `fileSize`, `filePath`, `thumbnailPath`, `width`, `height`,
+`durationMs` and `uploadedAt` (ISO 8601, UTC). It is a read, open to every
+signed-in account as a folder listing is; the thumbnail itself is still served
+by `GET /api/thumbnail?path=`. Until the table exists it answers `503`.
 
 ## Favorites
 
@@ -702,12 +789,18 @@ server's operator runs:
 php tools/reset-two-factor.php <username>
 ```
 
-**Codes and limits.** Codes are six digits from `random_int()`, stored only as
-an HMAC under `TWO_FACTOR_SECRET`, single-use, and valid for
-`TWO_FACTOR_CODE_TTL_SECONDS` (300). Each survives `TWO_FACTOR_MAX_ATTEMPTS`
-wrong guesses; asking for another replaces it and waits
-`TWO_FACTOR_RESEND_SECONDS` (60). Per hour, at most `TWO_FACTOR_EMAIL_PER_HOUR`
-code emails go to one account and to one address,
+**Codes and limits.** Codes are six digits from `random_int()`, single-use, and
+valid for `TWO_FACTOR_CODE_TTL_SECONDS` (300). A code is kept only in the
+session that asked for it, as a salted hash — never in the database, so a copy
+of the database (a backup, a phpMyAdmin left open) holds nothing that turns
+into a live code. Each sign-in has its own: signing in on a second device does
+not stop a code already sent to the first, and no session can use another's.
+Each code survives `TWO_FACTOR_MAX_ATTEMPTS` wrong guesses; asking for another
+replaces it and waits `TWO_FACTOR_RESEND_SECONDS` (60).
+
+The hourly limits are kept in the database, per account and per client
+address, so opening new sessions does not reset them. Per hour, at most
+`TWO_FACTOR_EMAIL_PER_HOUR` code emails go to one account and to one address,
 `TWO_FACTOR_EMAIL_IP_PER_HOUR` from one client address, and after
 `TWO_FACTOR_FAILURES_PER_HOUR` wrong codes (or recovery codes) for one account
 — `TWO_FACTOR_IP_FAILURES_PER_HOUR` from one client address — verification is
@@ -727,12 +820,14 @@ round the code.
 **What the server needs.**
 
 1. `php database/migrate.php` — adds two nullable columns to `users`
-   (`two_factor_email`, `two_factor_enabled_at`), the tables
-   `two_factor_challenges` and `two_factor_recovery_codes`, and the `email_*`
-   values of `login_attempts.scope`. No account data is deleted, and every
-   account starts with it off. Until it has run, sign-in works exactly as
-   before and the settings panel says the database needs updating. Without a
-   PHP command line (phpMyAdmin or Adminer only), run
+   (`two_factor_email`, `two_factor_enabled_at`), the table
+   `two_factor_recovery_codes`, and the `email_*` values of
+   `login_attempts.scope`. No account data is deleted, and every account
+   starts with it off. (A database set up by an earlier version also has
+   `two_factor_challenges`, where codes used to wait; nothing uses it now, and
+   `migrate.php` says it can be dropped.) Until it has run, sign-in works
+   exactly as before and the settings panel says the database needs updating.
+   Without a PHP command line (phpMyAdmin or Adminer only), run
    `database/migrations/20261009_two_factor_email.sql` against the CloudHub
    database instead: the same changes as plain SQL, and safe to run again.
    Both work on a database that never had two-step verification and on one set
@@ -750,7 +845,10 @@ round the code.
    | `MAIL_FROM_NAME` | the sender's name, also used in each message (default `CloudHub`) |
    | `SMTP_TIMEOUT_SECONDS` | how long to wait for the server (default 10) |
    | `SMTP_CA_FILE` | a CA bundle, for a PHP without one (Android/KSWEB) |
-   | `TWO_FACTOR_SECRET` | 32+ random bytes, hex: `php -r 'echo bin2hex(random_bytes(32)), PHP_EOL;'` |
+
+   `TWO_FACTOR_SECRET`, which earlier versions asked for, is no longer read:
+   codes stay out of the database, so there is nothing for it to protect.
+   Remove it from `.env` whenever convenient.
 
    For example, Gmail (needs 2-Step Verification on the Google account, then
    an app password from *Google Account → Security → App passwords*):
@@ -769,8 +867,10 @@ round the code.
    Amazon SES…) works with the SMTP credentials it issues. CloudHub signs in
    with a username and password (AUTH PLAIN or LOGIN), so a provider that only
    allows OAuth for SMTP cannot be used. A domain of your own needs SPF and
-   DKIM set up for the sender, or codes land in spam. Values are read as
-   written: don't wrap a password in quotes unless the quotes are part of it.
+   DKIM set up for the sender, or codes land in spam. Quotes and spaces around
+   a value are removed when `.env` is read, so a password that begins or ends
+   with a quote character or a space arrives changed (the log then says
+   `AUTH refused (535)`): have the provider issue another.
 
    Certificates are always verified against `SMTP_HOST`. On Android/KSWEB,
    whose PHP often has no CA bundle, download one (for example curl's
@@ -792,6 +892,15 @@ round the code.
    the server is down, slow or refuses the message; the person is told the
    email could not be sent and can try again or use a recovery code, and the
    log says which step failed (`two-step code not sent: smtp: …`).
+
+   An administrator does not have to read the log: **Security** →
+   **Two-step verification** says the same, as *Server setting: …* (the API
+   answers it as `mailProblem`, to administrators only). It also catches a
+   setting written twice in `.env` — only the first line counts, so a section
+   pasted in below the one it was meant to replace leaves the old, empty
+   `SMTP_HOST` in charge. When a code cannot be sent, an administrator's
+   message also names the mail server's step and status (for example `AUTH
+   refused (535)`, with a reminder that Gmail needs an app password).
 
 **Coming from text-message codes.** The update removes the SMS gateway
 settings (`SMS_*`, `TWILIO_*` — delete them from `.env`) and code. An account
@@ -825,16 +934,15 @@ the same guard as every other route. Refusals carry stable codes —
 show at most a masked address (`k•••@example.com`). The Users list
 (`GET /api/users`) gains `twoFactorEnabled`, never an address.
 
-**The Android app** (Cloudhub-2) asks for the emailed code too, from version
-4.4: after a right password it has the code sent, takes it (or a recovery
-code), and keeps the same limits and countdowns as the web app; **Settings** →
-**Two-step verification** turns it on and off, changes the address and makes
-new recovery codes. Version 4.3 was built for text-message codes: it can still
-finish a sign-in — it asks the server to send the code and checks it — but
-speaks of texts, and cannot turn it on or change the address (it asks for a
-phone number). Version 4.2 and earlier show the server's message — *"This
-account uses two-step verification…"* — instead of signing in, and cost no
-email.
+**The Android app** (Cloudhub-2) was built for the text-message codes, up to
+and including 4.7. It can finish a sign-in — after a right password it asks
+the server to send the code and checks it, or a recovery code — but speaks of
+a texted code and a phone number ending in "••". Its **Settings** → **Two-step
+verification** screen cannot manage email codes: it asks for a phone number
+and reports that the server cannot send text messages. Turn it on, change the
+address and make new recovery codes from the web app. Version 4.2 and earlier
+show the server's message — *"This account uses two-step verification…"* —
+instead of signing in, and cost no email.
 
 ## Storage and quotas
 

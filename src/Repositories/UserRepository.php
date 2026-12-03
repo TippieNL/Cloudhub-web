@@ -5,6 +5,7 @@ namespace CloudHub\Repositories;
 
 use CloudHub\Services\Authorization;
 use CloudHub\Services\Auth;
+use CloudHub\Services\TwoFactor\Accounts;
 use PDO;
 use RuntimeException;
 
@@ -62,7 +63,7 @@ final class UserRepository
             $stmt = $this->db->prepare('SELECT role, is_active, two_factor_enabled_at FROM users WHERE id = ?');
             $stmt->execute([$id]);
         } catch (\PDOException $e) {
-            if (!TwoFactorRepository::missingSchema($e)) throw $e;
+            if (!Accounts::missingSchema($e)) throw $e;
             $stmt = $this->db->prepare('SELECT role, is_active, NULL AS two_factor_enabled_at FROM users WHERE id = ?');
             $stmt->execute([$id]);
         }

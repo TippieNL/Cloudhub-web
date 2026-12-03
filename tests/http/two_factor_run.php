@@ -30,13 +30,13 @@ require __DIR__.'/Client.php';
 
 use CloudHub\Helpers\Db;
 use CloudHub\Repositories\UserRepository;
-use CloudHub\Services\TwoFactor;
+use CloudHub\Services\TwoFactor\RecoveryCodes;
 use CloudHub\Tests\Http\Client;
 use CloudHub\Tests\Http\Response;
 
 $root = dirname(__DIR__, 2);
 $work = sys_get_temp_dir().'/cloudhub-2fa-http-'.bin2hex(random_bytes(4));
-foreach (['sink', 'tlssink', 'sessions'] as $sub) mkdir($work.'/'.$sub, 0775, true);
+foreach (['sink', 'tlssink', 'sessions', 'own'] as $sub) mkdir($work.'/'.$sub, 0775, true);
 
 /* ---- accounts of our own -------------------------------------------------- */
 
@@ -109,7 +109,7 @@ $serve([PHP_BINARY, __DIR__.'/smtp_sink.php', (string)$tlsSinkPort, $work.'/tlss
 $smtpPassword = 'sink-pass-'.bin2hex(random_bytes(6));
 $common = [
     'APP_ENV' => 'production', 'APP_URL' => 'https://cloud.example.test', 'TRASH_ENABLED' => 'false',
-    'TWO_FACTOR_SECRET' => bin2hex(random_bytes(32)), 'SMTP_TIMEOUT_SECONDS' => '2',
+    'SMTP_TIMEOUT_SECONDS' => '2',
     'SMTP_USERNAME' => 'sink-user', 'SMTP_PASSWORD' => $smtpPassword,
     'MAIL_FROM_ADDRESS' => 'codes@cloudhub.test', 'MAIL_FROM_NAME' => 'CloudHubTest', 'SMTP_CA_FILE' => '',
     // The hourly limits are proven in tests/phase54_two_factor_test.php with a
@@ -137,9 +137,12 @@ foreach ($servers as $name => $env) {
 }
 
 register_shutdown_function(static function () use (&$processes, $db, $ids, $work): void {
+    // This process's own session (see edit_session()) would otherwise be
+    // written after this has tidied up.
+    if (session_status() === PHP_SESSION_ACTIVE) session_abort();
     foreach ($processes as $process) { if (is_resource($process)) { proc_terminate($process); proc_close($process); } }
     foreach ($ids as $id) {
-        foreach (['DELETE FROM two_factor_challenges WHERE user_id = ?', 'DELETE FROM two_factor_recovery_codes WHERE user_id = ?', 'DELETE FROM users WHERE id = ?'] as $sql) {
+        foreach (['DELETE FROM two_factor_recovery_codes WHERE user_id = ?', 'DELETE FROM users WHERE id = ?'] as $sql) {
             try { $db->prepare($sql)->execute([$id]); } catch (Throwable) {}
         }
     }
@@ -232,6 +235,26 @@ function recheck_now(Client $client): void
     file_put_contents($file, preg_replace('/account_checked_at\|i:\d+;/', 'account_checked_at|i:1;', $data));
 }
 
+/**
+ * Change what the server keeps in a client's session, between its requests:
+ * how this suite moves a code's clock, the way recheck_now() moves the
+ * account check's. Emailed codes wait in the session (two_factor_login.code,
+ * two_factor_action.code), so this is where their time is.
+ *
+ * session_decode()/session_encode() read and write the server's own format;
+ * this process holds a session of its own, elsewhere, for them to work in.
+ */
+function edit_session(Client $client, callable $change): void
+{
+    global $work;
+    $file = $work.'/sessions/sess_'.$client->cookie('cloudhub_session');
+    $_SESSION = [];
+    if (!is_file($file) || !session_decode((string)file_get_contents($file))) throw new RuntimeException('no session to edit at '.$file);
+    $change($_SESSION);
+    file_put_contents($file, (string)session_encode());
+    $_SESSION = [];
+}
+
 /** Sign in to an account with two-step verification on, all the way. */
 function sign_in_with_code(Client $client, string $user, string $password, string $which = 'sink'): Response
 {
@@ -247,6 +270,12 @@ function enable(Client $client, string $password, string $email, string $which =
     $client->post('/api/users/me/two-factor/start', ['action' => 'email', 'currentPassword' => $password, 'email' => $email]);
     return $client->post('/api/users/me/two-factor/confirm', ['code' => code_of(last_mail($which))])->json ?? [];
 }
+
+ini_set('session.save_path', $work.'/own');
+ini_set('session.use_cookies', '0');
+ini_set('session.use_only_cookies', '0');
+ini_set('session.cache_limiter', '');
+session_start();
 
 [$editor, $editorPass] = $accounts['editor'];
 [$viewer, $viewerPass] = $accounts['viewer'];
@@ -450,13 +479,12 @@ scenario('signing in with the emailed code', function () use ($base, $editor, $e
     check('nor by a session that never gave the password', $stolen->status === 401 && $elsewhere->get('/api/files/list', ['path' => '/'])->status === 401);
 });
 
-scenario('expired, exhausted and replaced codes', function () use ($base, $db, $editor, $editorPass, $ids) {
+scenario('expired and exhausted codes, and one code per session', function () use ($base, $db, $editor, $editorPass, $ids) {
     $c = new Client($base);
     $c->signIn($editor, $editorPass);
     $c->post('/api/auth/two-factor/send');
     $code = code_of(last_mail());
-    $db->prepare("UPDATE two_factor_challenges SET expires_at = ? WHERE user_id = ? AND purpose = 'login'")
-        ->execute([gmdate('Y-m-d H:i:s', time() - 1), $ids['editor']]);
+    edit_session($c, static function (array &$session): void { $session['two_factor_login']['code']['expiresAt'] = time() - 1; });
     $late = $c->post('/api/auth/two-factor/verify', ['code' => $code]);
     check('a code past its time is refused', $late->status === 410 && $late->errorCode() === 'TWO_FACTOR_CODE_EXPIRED', $late->describe());
 
@@ -478,8 +506,11 @@ scenario('expired, exhausted and replaced codes', function () use ($base, $db, $
     $firstCode = code_of(last_mail());
     $later = new Client($base);
     $later->signIn($editor, $editorPass);
-    $replaced = $first->post('/api/auth/two-factor/verify', ['code' => $firstCode]);
-    check('a later sign-in replaces an earlier one\'s code', $replaced->status === 410 && $first->get('/api/files/list', ['path' => '/'])->status === 401, $replaced->describe());
+    $borrowed = $later->post('/api/auth/two-factor/verify', ['code' => $firstCode]);
+    check('a later sign-in elsewhere cannot use an earlier one\'s code', $borrowed->status === 409 && $borrowed->errorCode() === 'TWO_FACTOR_CODE_NOT_SENT'
+        && $later->get('/api/files/list', ['path' => '/'])->status === 401, $borrowed->describe());
+    $kept = $first->post('/api/auth/two-factor/verify', ['code' => $firstCode]);
+    check('nor does it stop that code working', $kept->status === 200 && $first->get('/api/files/list', ['path' => '/'])->status === 200, $kept->describe());
 });
 
 scenario('a code for one purpose is no good for another', function () use ($base, $editor, $editorPass) {
@@ -538,8 +569,10 @@ scenario('a mail server that fails, refuses, stalls or hangs up never lets anyon
     $c = new Client($base);
     $c->signIn($editor, $editorPass);
     // Each try waits out the resend cooldown rather than sixty real seconds.
-    $clearCooldown = static function () use ($db, $ids): void {
-        $db->prepare("UPDATE two_factor_challenges SET sent_at = NULL WHERE purpose = 'login' AND user_id = ?")->execute([$ids['editor']]);
+    $clearCooldown = static function () use ($c): void {
+        edit_session($c, static function (array &$session): void {
+            if (isset($session['two_factor_login']['code'])) $session['two_factor_login']['code']['sentAt'] = time() - 3600;
+        });
     };
     $before = count(mails());
     sink('tempfail');
@@ -606,6 +639,40 @@ scenario('unencrypted SMTP to the internet is refused, and the operator told why
     check('but not the password', !str_contains($log, $smtpPassword));
 });
 
+scenario('an administrator is told why email is off, and where a send failed; nobody else is', function () use ($base, $url, $admin, $adminPass, $viewer, $viewerPass, $address) {
+    $a = new Client($url['quiet']);
+    $a->signIn($admin, $adminPass);
+    $quiet = $a->get('/api/users/me/two-factor');
+    check('with no SMTP_HOST, the administrator is told so', ($quiet->json['mailProblem'] ?? null) === 'SMTP_HOST is not set in .env, so email is off.', $quiet->describe());
+    $v = new Client($url['quiet']);
+    $v->signIn($viewer, $viewerPass);
+    check('a viewer is not', !array_key_exists('mailProblem', $v->get('/api/users/me/two-factor')->json ?? []));
+
+    $a = new Client($url['internet']);
+    $a->signIn($admin, $adminPass);
+    $internet = $a->get('/api/users/me/two-factor');
+    check('a setting the server refuses is named to the administrator', str_starts_with((string)($internet->json['mailProblem'] ?? ''),
+        'SMTP_ENCRYPTION=none is allowed only for a mail server on this machine or the local network; email is off.'), $internet->describe());
+    $start = $a->post('/api/users/me/two-factor/start', ['action' => 'email', 'currentPassword' => $adminPass, 'email' => $address('admin')]);
+    check('and so is trying to turn it on there', $start->errorCode() === 'EMAIL_NOT_CONFIGURED'
+        && str_contains((string)($start->json['error']['message'] ?? ''), 'Server setting: SMTP_ENCRYPTION=none'), $start->describe());
+
+    sink('authfail');
+    $a = new Client($base);
+    $a->signIn($admin, $adminPass);
+    $failed = $a->post('/api/users/me/two-factor/start', ['action' => 'email', 'currentPassword' => $adminPass, 'email' => $address('admin')]);
+    check('a send that fails tells the administrator where', ($failed->json['error']['code'] ?? '') === 'EMAIL_UNAVAILABLE'
+        && str_contains((string)($failed->json['error']['message'] ?? ''), 'Mail server: AUTH refused (535): SMTP_USERNAME and SMTP_PASSWORD were not accepted'), $failed->describe());
+    $a->post('/api/users/me/two-factor/cancel');
+    $v = new Client($base);
+    $v->signIn($viewer, $viewerPass);
+    $viewerFailed = $v->post('/api/users/me/two-factor/start', ['action' => 'email', 'currentPassword' => $viewerPass, 'email' => $address('viewer')]);
+    check('and a viewer only that it failed', ($viewerFailed->json['error']['code'] ?? '') === 'EMAIL_UNAVAILABLE'
+        && !str_contains((string)($viewerFailed->json['error']['message'] ?? ''), 'Mail server'), $viewerFailed->describe());
+    $v->post('/api/users/me/two-factor/cancel');
+    sink('ok');
+});
+
 /* ---- STARTTLS ------------------------------------------------------------------- */
 
 scenario('over STARTTLS, with a certificate the server trusts', function () use ($url, $accounts, $address, $smtpPassword) {
@@ -656,9 +723,9 @@ scenario('an account that had text-message codes on keeps a second step, by reco
     // As the update leaves it: on, with no address. two_factor_phone, where a
     // database still has it, plays no part.
     $db->prepare('UPDATE users SET two_factor_enabled_at = UTC_TIMESTAMP(), two_factor_email = NULL WHERE id = ?')->execute([$id]);
-    $codes = [TwoFactor::generateRecoveryCode(), TwoFactor::generateRecoveryCode()];
+    $codes = [RecoveryCodes::generateOne(), RecoveryCodes::generateOne()];
     $insert = $db->prepare('INSERT INTO two_factor_recovery_codes (user_id, code_hash, created_at) VALUES (?, ?, UTC_TIMESTAMP())');
-    foreach ($codes as $code) $insert->execute([$id, TwoFactor::recoveryHash($id, $code)]);
+    foreach ($codes as $code) $insert->execute([$id, RecoveryCodes::hash($id, $code)]);
     $c = new Client($base);
     $login = $c->signIn($name, $password);
     check('the password alone does not sign it in', $login->status === 401 && $login->errorCode() === 'TWO_FACTOR_REQUIRED'
@@ -799,6 +866,12 @@ scenario('codes, addresses and the SMTP password stay out of the logs and the tr
     check('no code in the audit trail', array_filter($codes, static fn(string $c): bool => str_contains((string)$trail, '"'.$c.'"')) === []);
     check('no address in the audit trail, only masked ones', array_filter($addresses, static fn(string $a): bool => stripos((string)$trail, $a) !== false) === []
         && str_contains((string)$trail, '•••@example.org'));
+    // A database set up before codes moved into the session still has the
+    // table they waited in. Nothing may write to it now.
+    $old = $db->query("SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'two_factor_challenges'")->fetchColumn();
+    $ours = implode(',', array_map('intval', $GLOBALS['ids']));
+    check('no code is kept in the database, not even in the table codes used to wait in', (int)$old === 0
+        || (int)$db->query("SELECT COUNT(*) FROM two_factor_challenges WHERE user_id IN ($ours)")->fetchColumn() === 0);
 });
 
 /* ---- report ----------------------------------------------------------------- */

@@ -64,6 +64,8 @@ return [
  // Two-step verification by email; see .env.example and SECURITY.md. With no
  // SMTP_HOST nobody can turn it on, and nothing about signing in changes.
  'smtp_host'=>trim((string)env('SMTP_HOST','')),
+ // Settings .env writes twice (see load_env()), for telling an administrator why email is off.
+ 'env_repeated'=>function_exists('env_repeated')?env_repeated():[],
  'smtp_port'=>(int)env('SMTP_PORT',0),
  'smtp_encryption'=>strtolower(trim((string)env('SMTP_ENCRYPTION','tls'))),
  'smtp_username'=>(string)env('SMTP_USERNAME',''),
@@ -72,7 +74,6 @@ return [
  'smtp_ca_file'=>trim((string)env('SMTP_CA_FILE','')),
  'mail_from_address'=>trim((string)env('MAIL_FROM_ADDRESS','')),
  'mail_from_name'=>trim((string)env('MAIL_FROM_NAME','CloudHub')),
- 'two_factor_secret'=>(string)env('TWO_FACTOR_SECRET',''),
  'two_factor_code_ttl_seconds'=>(int)env('TWO_FACTOR_CODE_TTL_SECONDS',300),
  'two_factor_max_attempts'=>(int)env('TWO_FACTOR_MAX_ATTEMPTS',5),
  'two_factor_resend_seconds'=>(int)env('TWO_FACTOR_RESEND_SECONDS',60),

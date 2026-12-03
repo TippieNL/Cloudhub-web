@@ -107,6 +107,13 @@ final class RebuildThumbnailsJob extends BaseJobType
             return;
         }
         $ctx->total((int)$p['found'], 'items');
+        if ($p['phase'] === 'catalogue') {
+            // Before make: each listed file's media catalogue row, then rows whose file has gone.
+            $m = (array)($p['media'] ?? []);
+            $done = array_sum(array_map('intval', array_intersect_key($m, array_flip(['added', 'updated', 'current', 'skipped', 'removed']))));
+            $ctx->progress(min((int)$p['found'], $done), 'Cataloguing photos and videos');
+            return;
+        }
         $ctx->progress((int)$p['processed'], $p['phase'] === 'make' ? 'Remaking thumbnails' : 'Removing what no longer belongs');
     }
 
