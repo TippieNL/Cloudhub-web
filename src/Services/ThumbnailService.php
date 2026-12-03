@@ -141,6 +141,16 @@ final class ThumbnailService
         return in_array(self::extensionOf($path), self::VIDEO_EXTENSIONS, true);
     }
 
+    /**
+     * Why nothing that makes image thumbnails can run here: no GD in the PHP
+     * that serves this site. Said before work is queued rather than after it
+     * fails -- a task begun without GD fails at once, and a scan without it
+     * calls every photo "skipped". The PHP a site runs under is often not the
+     * one on the command line: it is the site's PHP that needs GD.
+     */
+    public const NO_GD = 'This server\'s PHP does not have the GD extension loaded, so it cannot make image thumbnails. '
+        .'Enable GD in PHP\'s configuration (php.ini) and restart PHP.';
+
     /** Whether this server's GD reads files with this extension. */
     public static function canDecode(string $extension): bool
     {
@@ -334,7 +344,7 @@ final class ThumbnailService
             throw new RuntimeException('Not a supported thumbnail type', 400);
         }
         if (!extension_loaded('gd')) {
-            throw new RuntimeException('GD extension is required for image thumbnails', 503);
+            throw new RuntimeException(self::NO_GD, 503);
         }
         if (!self::canDecode($ext)) {
             throw new RuntimeException('This server cannot read .'.$ext.' images', 415);

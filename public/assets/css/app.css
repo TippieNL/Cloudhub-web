@@ -182,6 +182,8 @@ header>nav a{padding:8px 12px;white-space:nowrap;flex:0 0 auto}
 .usage-block h3{margin:0 0 8px}
 .storage-section{margin:24px 0 6px}
 .storage-section h3{margin:0}
+.storage-section button:disabled{opacity:.55;cursor:not-allowed;border-color:var(--border)}
+#thumbnail-status.error{color:#d33}
 /* An option in a confirmation, such as dropping video frames with a rebuild:
    a checkbox beside its words, not the full-width field the dialog's other
    inputs are. Flex would otherwise override the hidden attribute. */

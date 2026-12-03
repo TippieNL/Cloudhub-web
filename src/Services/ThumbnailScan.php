@@ -504,6 +504,8 @@ final class ThumbnailScan
             'startedAt' => $state['startedAt'] ?? null,
             'finishedAt' => $state['finishedAt'] ?? null,
             'format' => ThumbnailService::FORMAT,
+            // False: this PHP cannot make an image thumbnail at all (ThumbnailService::NO_GD).
+            'gd' => extension_loaded('gd'),
         ];
     }
 }

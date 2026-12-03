@@ -235,10 +235,10 @@ Three ways to run it:
 The report has `started`, `done`, `busy`, `phase`, `rebuild`, `videos`,
 `found`, `processed`, `generated`, `valid` (already current), `adopted` (video
 frames brought across), `failed`, `skipped` (videos with no frame yet, images
-this server's GD cannot read), `removed`, `startedAt`, `finishedAt` and
-`format`. In a rebuild, `generated` is every thumbnail remade, `valid` the
-video frames kept, and a video frame dropped is counted in `skipped` and in
-`removed`.
+this server's GD cannot read), `removed`, `startedAt`, `finishedAt`,
+`format` and `gd` (false: this PHP has no GD; see "Without GD"). In a rebuild,
+`generated` is every thumbnail remade, `valid` the video frames kept, and a
+video frame dropped is counted in `skipped` and in `removed`.
 
 ### Formats
 
@@ -259,6 +259,25 @@ carries, so flagging one costs no second stat of the video — and the client
 knows whether to fetch a kept frame or decode one, without having to ask and
 treat the failure as an answer. Requesting a video thumbnail that has not been
 generated yet returns `404`.
+
+### Without GD
+
+The PHP that serves the site needs the GD extension, and that is not always
+the PHP on the command line: a stack such as KSWEB, or a PHP-FPM pool, has a
+configuration of its own, so `php -m` in a terminal can list `gd` while the
+site has none. Without it no image thumbnail can be made, and CloudHub says so
+rather than failing later:
+
+- the **Storage page** says GD is missing and what to do, and **Rebuild all
+  thumbnails** is greyed out (the scan report's `gd` is `false`);
+- **Make thumbnails** and **Rebuild all thumbnails** are refused when asked for
+  (`503 NOT_AVAILABLE`, with that message) instead of being queued to fail —
+  as is a rebuild over `POST /api/thumbnails/scan`;
+- a task queued before GD went missing fails with the same message.
+
+To fix it, enable GD in that PHP's `php.ini` (usually the line `extension=gd`;
+some stacks have a switch for it in their settings instead) and restart that
+PHP. Reload the Storage page: the message goes and the button comes back.
 
 ### Caching
 
@@ -843,7 +862,9 @@ landed), and likewise a copy, a WebDAV `PUT` and the legacy multipart upload:
 
 Refusals come back as `507 INSUFFICIENT_STORAGE` and say where the caller
 stands (`You have used 4.1 GB of your 5 GB quota`) — 5xx messages are
-otherwise hidden, but a caller cannot act on what they are not told.
+otherwise hidden, but a caller cannot act on what they are not told. The same
+goes for `503 NOT_AVAILABLE`, which says what the server is missing (PHP's GD
+or zip extension, a database update) and how to add it.
 
 ### What the per-account figure counts
 
