@@ -26,9 +26,9 @@ interface JobType
     public function name(): string;
 
     /**
-     * 'read' or 'write': the role the owner needs to queue the job, and still
-     * needs when it runs -- an account demoted in between gets a failed job,
-     * not a write it no longer has the right to make.
+     * 'read', 'write' or 'admin': the role the owner needs to queue the job,
+     * and still needs when it runs -- an account demoted in between gets a
+     * failed job, not a write it no longer has the right to make.
      */
     public function capability(array $payload): string;
 

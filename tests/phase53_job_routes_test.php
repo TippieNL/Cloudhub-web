@@ -43,11 +43,20 @@ $create = substr($index, (int)strpos($index, "if (\$path === '/api/jobs' && \$me
 $checks['only registered types a client may queue can be queued'] =
     str_contains($create, "if (\$type === null || !\$type->clientCreatable()) throw new RuntimeException('Unknown operation', 400);");
 $checks["queueing checks the role the task's type needs"] =
-    substr_count($create, "=== 'write') Authorization::requireWrite();") === 2;
+    substr_count($create, 'require_capability($type->capability(') === 2;
+// An administrator's task -- rebuilding every thumbnail -- as well as a writer's.
+$capability = substr($index, (int)strpos($index, 'function require_capability('), 300);
+$checks['which may be an administrator\'s'] =
+    str_contains($capability, "if (\$capability === 'admin') Authorization::requireAdmin();")
+    && str_contains($capability, "elseif (\$capability === 'write') Authorization::requireWrite();");
+$checks['and the worker asks the owner again when it runs'] = str_contains(
+    (string)file_get_contents($root.'/src/Services/Jobs/Worker.php'),
+    "\$type->capability((array)\$job['payload']) === 'admin' && \$owner['role'] !== 'admin'");
 $checks['and the per-account limit'] = str_contains($create, "queue_admit((int)\$user['id'], \$config);");
 $checks['and read-only mode for a task that writes'] = str_contains($create, 'if ($type->writesStore($prepared[\'payload\'])) $fs->writable();');
 $retry = substr($index, (int)strpos($index, "if (\$action === 'retry' && \$method === 'POST')"), 900);
-$checks['a retry asks the role and read-only mode again'] = str_contains($retry, 'Authorization::requireWrite();') && str_contains($retry, '$fs->writable();');
+$checks['a retry asks the role and read-only mode again'] =
+    str_contains($retry, "require_capability(\$type->capability(\$job['payload']));") && str_contains($retry, '$fs->writable();');
 $run = substr($index, (int)strpos($index, "if (\$path === '/api/jobs/run' && \$method === 'POST')"), 1500);
 $checks['the web runner lets go of the session first'] = strpos($run, 'release_session_lock();') < strpos($run, 'runUntilIdle');
 $checks['and answers before it works'] = strpos($run, 'finish_response_early(') < strpos($run, 'runUntilIdle');

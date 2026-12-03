@@ -129,7 +129,7 @@ is made again the next time it is shown. Two details keep that true:
   the old bytes at that moment rather than racing it. Thumbnail URLs carry the
   size beside the time for the same reason. Only a file changed twice within
   one second by something other than CloudHub can keep the first one's
-  thumbnail (see **Starting over**).
+  thumbnail, until a rebuild (see **Rebuilding them all**).
 - Before a thumbnail is served its WebP header is checked, and the length the
   header declares against the file's, so one that a crash emptied or cut short
   is made again rather than sent.
@@ -165,6 +165,8 @@ so a 285 KB PNG declaring 10000x10000 pixels took one request to 704 MB, and
 - **By the scan**, for photos that were there before — see below — or by
   **Make thumbnails** on a folder (a task; see **Background tasks**), which
   does the same for one folder.
+- **By a rebuild**, which makes every one of them again — see **Rebuilding
+  them all**.
 
 Renaming, moving and copying carry thumbnails along — a copy is the same
 picture, so it gets its original's thumbnail without a decode, a copy made as a
@@ -214,21 +216,29 @@ Three ways to run it:
   server's user, like `tools/worker.php`:
 
   ```bash
-  php tools/thumbnails.php            # carry on, or start, until it is done
-  php tools/thumbnails.php --restart  # check every photo again from the start
-  php tools/thumbnails.php --status   # print the last report
+  php tools/thumbnails.php                    # carry on, or start, until it is done
+  php tools/thumbnails.php --restart          # check every photo again from the start
+  php tools/thumbnails.php --rebuild          # make every thumbnail again (see below)
+  php tools/thumbnails.php --rebuild --videos # ...and drop every video frame
+  php tools/thumbnails.php --stop             # stop a rebuild under way
+  php tools/thumbnails.php --status           # print the last report
   ```
 
 - **The API**, for other clients: `POST /api/thumbnails/scan` runs one slice
-  and returns the report (`{"restart": true}` begins again);
+  and returns the report (`{"restart": true}` begins again;
+  `{"rebuild": true}`, administrators only, begins a rebuild, and
+  `"videos": true` with it drops video frames too);
   `GET /api/thumbnails/scan` reads it. Running a slice is a write (admins and
   editors, CSRF-guarded); reading the report is open to any signed-in account.
   Neither touches the store, so neither retires cached listings.
 
-The report has `started`, `done`, `busy`, `phase`, `found`, `processed`,
-`generated`, `valid` (already current), `adopted` (video frames brought
-across), `failed`, `skipped` (videos with no frame yet, images this server's
-GD cannot read), `removed`, `startedAt`, `finishedAt` and `format`.
+The report has `started`, `done`, `busy`, `phase`, `rebuild`, `videos`,
+`found`, `processed`, `generated`, `valid` (already current), `adopted` (video
+frames brought across), `failed`, `skipped` (videos with no frame yet, images
+this server's GD cannot read), `removed`, `startedAt`, `finishedAt` and
+`format`. In a rebuild, `generated` is every thumbnail remade, `valid` the
+video frames kept, and a video frame dropped is counted in `skipped` and in
+`removed`.
 
 ### Formats
 
@@ -276,11 +286,59 @@ mirror takes about two and a half times the space the 300 px thumbnails did.
 Android app 4.x keeps working: it asks without `t`, and is served the new
 thumbnails.
 
-### Starting over
+### Rebuilding them all
 
-Delete `storage/.thumbnails/files` and `storage/.cache/thumbnail-scan.json`:
-every thumbnail is made again when it is next shown, or by the next scan. Video
-frames are contributed again by the next browser or phone that plays them.
+A scan only makes a thumbnail that is missing, stale or damaged. It cannot tell
+a thumbnail that is whole and carries its photo's time but is still not the
+one this version would make — made before a fix (EXIF orientation,
+transparency), or by a server whose GD or settings have since changed without
+`ThumbnailService::FORMAT` being raised — nor a photo remembered as unreadable
+that a newer decoder would read. A **rebuild** makes every one of them again:
+
+- **The Storage page** (administrators): **Rebuild all thumbnails** queues a
+  `thumbnails-rebuild` task, which runs to the end on the server with the page
+  closed, and shows its progress there and on the Tasks page. The confirmation
+  offers to drop video frames too.
+- **The command line**: `php tools/thumbnails.php --rebuild` (`--videos` to
+  drop video frames too); `--stop` stops one.
+- **The API**: `POST /api/thumbnails/scan` with `{"rebuild": true}`, as an
+  administrator, then ordinary POSTs to carry it on.
+
+It is the scan, in rebuild mode: the same walk, make and sweep, in the same
+slices, keeping its place the same way. In make it decodes every image again,
+current or not, and every photo marked unreadable; the sweep then removes what
+no longer belongs, as it always does. What makes it safe to run on a live
+server:
+
+- **No gaps.** Each new thumbnail replaces the old one in a single rename, so
+  galleries keep being served the old thumbnail until the new one is in place,
+  rather than nothing — and are not left making thousands on demand while the
+  rebuild runs.
+- **Video frames are kept** unless asked otherwise, because the server cannot
+  make them: with `videos`, each is dropped (the mirror's and any left in the
+  first layout) and the next browser or phone that shows the video makes it
+  again.
+- **One rebuild, whoever drives it.** Once under way, a rebuild is what the
+  scan is doing: the Android app's background slices and **Check now**, the
+  command line and the task all carry it on rather than starting something
+  else, and asking for a rebuild again joins the one under way (one asking
+  for the other kind — with or without video frames — begins again).
+- **Stopping it.** Cancel the task on the Tasks page, or run
+  `php tools/thumbnails.php --stop`. The scan carries on from where it was as
+  an ordinary one: what was remade stays remade, and the rest keep the
+  thumbnails they had. A task that fails — no room to keep thumbnails, say —
+  leaves the rebuild under way, so **Retry** carries it on rather than
+  starting over.
+
+A rebuild decodes every photo in the store, which a scan never does for a photo
+that already has a thumbnail, so beginning one is kept to administrators;
+on a phone with a large library it can take hours.
+
+Deleting `storage/.thumbnails/files` and `storage/.cache/thumbnail-scan.json`
+by hand still works, and frees the space at once: every thumbnail is then made
+when it is next shown, or by the next scan, and video frames by the next
+browser or phone that plays them. Galleries are slower meanwhile, as each
+folder is a cold cache again.
 
 ### Testing it
 
@@ -295,8 +353,11 @@ header, a name the mirror cannot hold, a path out of the store, a photo
 replaced within one second, a WebDAV client's empty file filled a moment later,
 a thumbnail cut short, a folder renamed only in case), keeps them in step
 through rename, move, copy and delete, runs a scan of 250 photos in many short
-slices, runs it again to make nothing, and ends by checking that no original
-was changed by any of it. The second does the same through the real routes —
+slices, runs it again to make nothing, rebuilds it — every thumbnail replaced
+in one rename, a wrong but valid-looking one put right, a photo marked
+unreadable tried again, video frames kept or dropped, a rebuild carried on
+rather than restarted, and stopped — and ends by checking that no original was
+changed by any of it. The second does the same through the real routes —
 chunked and multipart uploads, WebDAV, a video frame from a viewer, a
 background copy and **Make thumbnails** run by the worker, the scan run to done
 twice, a slice running while the same account lists a folder — and checks the
@@ -1157,6 +1218,7 @@ Remove and Download; the header shows how many are running.
 | `extract`    | Extract here on a `.zip`                                       | editor  |
 | `purge`      | Emptying a large trash; deleting a large folder with the trash off | editor |
 | `thumbnails` | Make thumbnails on a folder                                    | editor  |
+| `thumbnails-rebuild` | Rebuild all thumbnails on the Storage page (see **Rebuilding them all**) | admin |
 | `duplicates` | Scan on the Duplicates page                                    | editor  |
 | `checksum`   | Checksum (SHA-256) on a file                                   | viewer  |
 

@@ -179,7 +179,7 @@ final class ProbeJob52 extends BaseJobType
     public function run(JobContext $ctx): array { return (self::$body)($ctx); }
 }
 $types = new JobTypes(...[...array_map(static fn(string $n) => JobTypes::standard()->get($n),
-    ['copy', 'archive', 'extract', 'purge', 'thumbnails', 'duplicates', 'checksum']), new ProbeJob52()]);
+    ['copy', 'archive', 'extract', 'purge', 'thumbnails', 'thumbnails-rebuild', 'duplicates', 'checksum']), new ProbeJob52()]);
 $worker = new Worker($env, $types, $registry, 'cli');
 $jobs = $env->jobs();
 $user = ['id' => 1, 'username' => 'ed', 'role' => 'editor'];
@@ -474,6 +474,49 @@ if (function_exists('imagewebp')) {
     $checks['a background copy carries the thumbnail along'] = $carried['status'] === 'completed'
         && $copyThumb === $base.'/project/storage/.thumbnails/files/album/photo.png.webp'
         && file_get_contents($copyThumb) === file_get_contents($kept);
+
+    // Rebuilding every thumbnail: the whole-store scan, run to the end in
+    // rebuild mode by an administrator's task.
+    $inodeBefore = fileinode($kept);
+    $rebuilt = $run($queue('thumbnails-rebuild', [], 3));
+    clearstatcache();
+    $checks['a rebuild makes every thumbnail again, current or not'] = $rebuilt['status'] === 'completed'
+        && $rebuilt['result']['made'] === 2 && $rebuilt['result']['found'] === 2 && $rebuilt['result']['videos'] === false
+        && fileinode($kept) !== $inodeBefore && $env->thumbnails()->current($root.'/src/photo.png', true) === $kept;
+    $checks['through the same scan the API and the command line run'] =
+        ($scanned = $env->thumbnailScan()->progress())['done'] && $scanned['rebuild'] && $scanned['generated'] === 2;
+    $checks['and reports its progress against what it found'] =
+        $rebuilt['progress_total'] === 2 && $rebuilt['progress_done'] === 2 && $rebuilt['progress_unit'] === 'items';
+    $checks['it is an administrator\'s, and one at a time'] = $types->get('thumbnails-rebuild')->capability([]) === 'admin'
+        && $types->get('thumbnails-rebuild')->exclusive() && !$types->get('thumbnails-rebuild')->writesStore([]);
+    $editorsRebuild = $run($queue('thumbnails-rebuild', ['videos' => true], 1));
+    $checks['and asked again when it runs: an editor\'s fails'] = $editorsRebuild['status'] === 'failed'
+        && str_contains((string)$editorsRebuild['error'], 'no longer an administrator');
+    $checks['whether to drop video frames is a yes or a no'] = $refusal('thumbnails-rebuild', ['videos' => 'yes']) === 422
+        && $types->get('thumbnails-rebuild')->prepare(['videos' => true], $env, $user)['payload'] === ['videos' => true];
+
+    // Cancelled part way: the rebuild stops, wherever it is being driven --
+    // otherwise the Android app's next slice would carry it on regardless.
+    $scanner = $env->thumbnailScan();
+    $underWay = $scanner->run(0.0, false, true);
+    $cancelling = $queue('thumbnails-rebuild', [], 3);
+    $db->prepare('UPDATE jobs SET state = ? WHERE id = ?')->execute([json_encode(['scan' => $underWay['startedAt']]), $cancelling['id']]);
+    $others = ['copy', 'archive', 'extract', 'purge', 'thumbnails', 'duplicates', 'checksum', 'probe'];
+    $claimedRebuild = $jobs->claimNext('cli:test:rebuild', $others);
+    $db->prepare('UPDATE jobs SET cancel_requested = 1 WHERE id = ?')->execute([$cancelling['id']]);
+    $stoppedBy = null;
+    try {
+        $types->get('thumbnails-rebuild')->run(new JobContext($jobs, $claimedRebuild, $env, static fn(): bool => false));
+    } catch (\CloudHub\Services\Jobs\JobCancelled $e) {
+        $stoppedBy = $e;
+    }
+    $afterCancel = $scanner->progress();
+    $checks['a cancelled rebuild stops the rebuild, not only the task'] = $claimedRebuild['id'] === $cancelling['id']
+        && $stoppedBy !== null && !$afterCancel['rebuild'] && !$afterCancel['done'] && $afterCancel['startedAt'] === $underWay['startedAt'];
+    $jobs->cancelled($claimedRebuild['id'], (string)$claimedRebuild['claim_token']);
+    $finishedOrdinary = $scanner->run(30.0);
+    $checks['and the scan finishes as an ordinary one, making nothing already there'] =
+        $finishedOrdinary['done'] && !$finishedOrdinary['rebuild'] && $finishedOrdinary['generated'] === 0 && $finishedOrdinary['valid'] === 2;
 }
 
 // Duplicates, one at a time.
